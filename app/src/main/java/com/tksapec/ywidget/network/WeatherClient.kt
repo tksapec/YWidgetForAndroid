@@ -79,6 +79,7 @@ class WeatherClient {
                 }
             }
             ?: error(WEATHER_TEMPERATURE_ERROR_MESSAGE)
+        if (!temperature.isFinite()) error(WEATHER_TEMPERATURE_ERROR_MESSAGE)
         return CurrentWeather(
             code = code,
             temperatureCelsius = temperature,

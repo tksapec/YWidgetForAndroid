@@ -1,6 +1,5 @@
 package com.tksapec.ywidget.network
 
-import android.util.Log
 import com.tksapec.ywidget.data.NewsCategory
 import com.tksapec.ywidget.data.NewsItem
 import java.io.IOException
@@ -77,14 +76,9 @@ class RssClient(
 
     private inline fun <T> HttpURLConnection.useInputStream(block: (InputStream) -> T): T {
         return try {
-            if (responseCode !in 200..299) {
-                val body = try {
-                    errorStream?.bufferedReader()?.use { it.readText().take(240) }.orEmpty()
-                } catch (_: Exception) {
-                    ""
-                }
-                Log.w("RssClient", "RSS HTTP $responseCode: $body")
-                throw RssHttpException(responseCode)
+            val statusCode = responseCode
+            if (statusCode !in 200..299) {
+                throw RssHttpException(statusCode)
             }
             inputStream.use(block)
         } finally {

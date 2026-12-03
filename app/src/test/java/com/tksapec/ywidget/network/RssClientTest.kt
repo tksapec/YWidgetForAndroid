@@ -1,6 +1,7 @@
 package com.tksapec.ywidget.network
 
 import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import com.tksapec.ywidget.data.NewsCategory
@@ -13,14 +14,36 @@ class RssClientTest {
     private val client = RssClient { KXmlParser() }
 
     private class FakeRssConnection : HttpURLConnection(java.net.URL("https://example.com/rss")) {
+        var responseCodeValue = 200
+        var responseCodeReadCount = 0
+        var errorStreamRead = false
+        var disconnected = false
+        var inputFailure = false
+
         override fun connect() = Unit
-        override fun disconnect() = Unit
+        override fun disconnect() {
+            disconnected = true
+        }
         override fun usingProxy(): Boolean = false
-        override fun getResponseCode(): Int = 200
-        override fun getInputStream(): InputStream = ByteArrayInputStream(
-            "<rss><channel><item><title>Title</title><link>https://example.com/a</link></item></channel></rss>"
-                .toByteArray(),
-        )
+        override fun getResponseCode(): Int {
+            responseCodeReadCount += 1
+            return responseCodeValue
+        }
+        override fun getErrorStream(): InputStream? {
+            errorStreamRead = true
+            return ByteArrayInputStream("private upstream body".toByteArray())
+        }
+        override fun getInputStream(): InputStream {
+            if (inputFailure) {
+                return object : InputStream() {
+                    override fun read(): Int = throw IOException("upstream body must not be exposed")
+                }
+            }
+            return ByteArrayInputStream(
+                "<rss><channel><item><title>Title</title><link>https://example.com/a</link></item></channel></rss>"
+                    .toByteArray(),
+            )
+        }
     }
 
     @Test
@@ -31,6 +54,34 @@ class RssClientTest {
 
         assertEquals(10_000, connection.connectTimeout)
         assertEquals(10_000, connection.readTimeout)
+        assertTrue(connection.disconnected)
+    }
+
+    @Test
+    fun nonSuccessResponseDoesNotReadErrorBodyAndDisconnects() {
+        val connection = FakeRssConnection().apply { responseCodeValue = 503 }
+
+        val error = runCatching { client.fetch(NewsCategory.Top, connection) }.exceptionOrNull()
+
+        assertTrue(!connection.errorStreamRead)
+        assertEquals(1, connection.responseCodeReadCount)
+        assertTrue(error is RssHttpException)
+        assertEquals(503, (error as RssHttpException).responseCode)
+        assertEquals("RSS HTTP 503", error.message)
+        assertTrue(!error.message.orEmpty().contains("private upstream body"))
+        assertTrue(connection.disconnected)
+    }
+
+    @Test
+    fun inputFailureStillDisconnects() {
+        val connection = FakeRssConnection().apply {
+            inputFailure = true
+        }
+
+        val error = runCatching { client.fetch(NewsCategory.Top, connection) }.exceptionOrNull()
+
+        assertTrue(error is RssParseException)
+        assertTrue(connection.disconnected)
     }
 
     @Test

@@ -29,6 +29,26 @@ class YahooRainClientTest {
         assertEquals(10 * 60_000L, center[1].timestampMillis - center[0].timestampMillis)
     }
 
+    @Test
+    fun acceptsZeroDecimalAndNumericStringRainfallValues() {
+        val body = """
+            {"Feature":[
+              {"Geometry":{"Coordinates":"135.000000,35.000000"},"Property":{"WeatherList":{"Weather":[
+                {"Type":"observation","Date":"202608230900","Rainfall":0},
+                {"Type":"forecast","Date":"202608230910","Rainfall":"1.25"}
+              ]}}},
+              {"Geometry":{"Coordinates":"134.970000,35.000000"},"Property":{"WeatherList":{"Weather":[
+                {"Type":"forecast","Date":"202608230910","Rainfall":0.0}
+              ]}}}
+            ]}
+        """.trimIndent()
+
+        val observations = YahooRainClient("client-id").parseRainObservations(body, points)
+
+        assertEquals(0.0, observations.first { it.probeId == RAIN_CENTER_PROBE_ID }.rainfallMmPerHour, 0.0)
+        assertEquals(1.25, observations.first { it.type == RainObservationType.Forecast }.rainfallMmPerHour, 0.0)
+    }
+
     @Test(expected = YahooRainParseException::class)
     fun rejectsResponseWithoutFeatureArray() {
         YahooRainClient("client-id").parseRainObservations("{\"ResultInfo\":{\"Status\":200}}", points)

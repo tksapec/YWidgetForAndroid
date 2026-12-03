@@ -128,7 +128,8 @@ internal class YahooRainClient(private val clientId: String) {
                     item["Rainfall"]?.jsonPrimitive?.doubleOrNull
                 } catch (_: Exception) {
                     null
-                } ?: throw YahooRainParseException("Yahoo rain Weather item has invalid Rainfall")
+                }?.takeIf { it.isFinite() && it >= 0.0 }
+                    ?: throw YahooRainParseException("Yahoo rain Weather item has invalid Rainfall")
                 RainObservation(
                     probeId = probe.id,
                     type = type,
