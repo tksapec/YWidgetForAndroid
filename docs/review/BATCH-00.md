@@ -18,6 +18,7 @@ Batch 00 は現状監査のみ。製品コード、ビルド設定、依存関�
 - 指示は git fetch origin review/instructions の後、git show origin/review/instructions:docs/review/BATCH-00.md で読む。実際に読んだ指示コミットSHAを記録。指示ブランチを作業ブランチへ統合しない。
 - GitHub Actionsを起動しない。PushによってActionsが起動し得る設定が見つかった場合はPushを停止して報告する。自動PR、外部公開、秘密情報の登録は禁止。
 - Cloud環境を優先。必要な範囲の検証のみ実行し、無意味な全再ビルド・繰り返し取得を避ける。ユーザーのモデル・利用枠制約に従う。
+- 全BatchのCodex作業は原則 GPT-6 Luna を使用し、通常は軽い思考設定を優先する。Lunaでは解決困難な設計・原因調査・重大な品質問題など、成果の品質確保にどうしても必要な場合に限り上位モデルの使用を許可する。単なる作業量・時間短縮を理由とする変更は不可。上位モデルを使用した場合は対象作業、モデル・思考設定、必要と判断した理由を報告し、必要な範囲に限定して作業後はLunaに戻す。既存の利用枠消費レート上限（6.1 Terra、ユーザーが別途明示した場合を除く）は維持する。モデルの変更を環境から行えない場合はその旨を報告し、変更したと主張しない。
 
 ## 3. 現行仕様の確定
 README.md、CHANGELOG.md、docs/RELEASE.md、docs/YAHOO_RAIN_API_SETUP.md、Gradle設定、AndroidManifest、全ソース・テスト・リソースを確認する。
