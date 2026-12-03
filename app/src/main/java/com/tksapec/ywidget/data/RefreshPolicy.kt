@@ -53,5 +53,9 @@ internal fun isAllowedExternalUrl(url: String): Boolean {
     } catch (_: Exception) {
         return false
     }
-    return uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+    if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()) return false
+    if (uri.rawUserInfo != null || uri.host.any { it.code < 0x21 }) return false
+    if (url.any { it.code < 0x20 || it.code == 0x7f }) return false
+    if (uri.port !in -1..65535 || uri.port == 0) return false
+    return true
 }

@@ -97,6 +97,8 @@ internal fun buildRainProbePoints(
     longitude: Double,
     radiusKm: Double = RAIN_ALERT_RADIUS_KM,
 ): List<RainProbePoint> {
+    require(latitude.isFinite() && latitude in -90.0..90.0 && longitude.isFinite() && longitude in -180.0..180.0)
+    require(radiusKm.isFinite() && radiusKm >= 0.0)
     val safeRadiusKm = radiusKm.coerceAtLeast(0.0)
     val latitudeRadians = Math.toRadians(latitude)
     val kilometersPerDegreeLatitude = 111.32
@@ -111,7 +113,7 @@ internal fun buildRainProbePoints(
         longitude = normalizeLongitude(longitude + eastWestDelta * eastFactor),
     )
 
-    return listOf(
+    val points = listOf(
         RainProbePoint(RAIN_CENTER_PROBE_ID, latitude, normalizeLongitude(longitude), isCenter = true),
         point("n", 1.0, 0.0),
         point("ne", diagonalScale, diagonalScale),
@@ -122,6 +124,10 @@ internal fun buildRainProbePoints(
         point("w", 0.0, -1.0),
         point("nw", diagonalScale, -diagonalScale),
     )
+    require(points.map { it.id }.toSet().size == points.size)
+    require(points.map { it.latitude to it.longitude }.toSet().size == points.size)
+    require(points.all { it.latitude.isFinite() && it.longitude.isFinite() })
+    return points
 }
 
 internal fun evaluateRainAlert(
@@ -325,8 +331,9 @@ private data class RainCandidate(
 )
 
 private fun normalizeLongitude(longitude: Double): Double {
-    var normalized = longitude
-    while (normalized > 180.0) normalized -= 360.0
-    while (normalized < -180.0) normalized += 360.0
+    if (!longitude.isFinite()) return Double.NaN
+    var normalized = longitude % 360.0
+    if (normalized > 180.0) normalized -= 360.0
+    if (normalized < -180.0) normalized += 360.0
     return normalized
 }

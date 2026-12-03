@@ -54,9 +54,12 @@ class YahooRainClientTest {
         YahooRainClient("client-id").parseRainObservations("{\"ResultInfo\":{\"Status\":200}}", points)
     }
 
-    @Test(expected = YahooRainParseException::class)
+    @Test
     fun rejectsMalformedJson() {
-        YahooRainClient("client-id").parseRainObservations("not-json", points)
+        val error = runCatching { YahooRainClient("client-id").parseRainObservations("not-json", points) }.exceptionOrNull()
+        assertTrue(error is YahooRainParseException)
+        assertEquals("Yahoo rain response is not valid JSON", error?.message)
+        assertEquals(null, error?.cause)
     }
 
     @Test
@@ -69,6 +72,22 @@ class YahooRainClientTest {
         assertTrue(url.contains("interval=5"))
         assertTrue(url.contains("past=0"))
         assertTrue(url.contains("coordinates=135.0,35.0%20134.97,35.0"))
+    }
+
+    @Test fun requestUrlRejectsInvalidCoordinatesAndOversizeUrls() {
+        val invalid = points + RainProbePoint("bad", latitude = Double.NaN, longitude = 0.0)
+        assertTrue(runCatching { YahooRainClient("client-id").buildRequestUrl(invalid) }.isFailure)
+        val duplicates = listOf(points.first(), points.first().copy(id = "duplicate"))
+        assertTrue(runCatching { YahooRainClient("client-id").buildRequestUrl(duplicates) }.isFailure)
+        val oversized = listOf(RainProbePoint(RAIN_CENTER_PROBE_ID, latitude = 35.0, longitude = 135.0, isCenter = true))
+        assertTrue(runCatching { YahooRainClient("x".repeat(3000)).buildRequestUrl(oversized) }.isFailure)
+    }
+
+    @Test fun rejectsInvalidCalendarDateAndNonAsciiDate() {
+        for (date in listOf("202602300900", "２０２６０８２３０９００", "20260823090x")) {
+            val body = SAMPLE_JSON.replace("202608230900", date)
+            assertTrue(date, runCatching { YahooRainClient("client-id").parseRainObservations(body, points) }.exceptionOrNull() is YahooRainParseException)
+        }
     }
 
     companion object {

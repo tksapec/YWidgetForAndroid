@@ -7,6 +7,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RainAlertTest {
+    @Test fun rainProbeBuilderRejectsInvalidCoordinatesAndPreservesNineUniqueProbes() {
+        assertEquals(9, buildRainProbePoints(89.99, 179.99).map { it.id }.toSet().size)
+        assertEquals(9, buildRainProbePoints(89.99, 179.99).size)
+        assertTrue(runCatching { buildRainProbePoints(Double.NaN, 0.0) }.isFailure)
+        assertTrue(runCatching { buildRainProbePoints(0.0, 181.0) }.isFailure)
+        assertTrue(runCatching { buildRainProbePoints(0.0, 0.0, Double.POSITIVE_INFINITY) }.isFailure)
+        assertTrue(runCatching { buildRainProbePoints(89.999, 179.999, Double.MAX_VALUE) }.isFailure)
+        assertTrue(runCatching { buildRainProbePoints(90.0, 0.0) }.isFailure)
+    }
     @Test
     fun probePointsContainCenterAndEightSurroundingPoints() {
         val points = buildRainProbePoints(latitude = 35.0, longitude = 135.0)

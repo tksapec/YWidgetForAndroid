@@ -120,6 +120,13 @@ class YahooRainClientValidationTest {
         assertEquals("Yahoo rain Weather item has invalid Rainfall", error?.message)
     }
 
+    @Test fun yahooJsonNestingIsBoundedBeforeParsing() {
+        val nested = "{".repeat(65) + "0" + "}".repeat(65)
+        val error = runCatching { YahooRainClient("client-id").parseRainObservations(nested, points) }.exceptionOrNull()
+        assertTrue(error is YahooRainParseException)
+        assertEquals(null, error?.cause)
+    }
+
     private fun response(vararg features: String): String =
         "{\"Feature\":[${features.joinToString(",")}] }"
 

@@ -79,5 +79,9 @@ class RefreshPolicyTest {
         assertFalse(isAllowedExternalUrl("http://news.yahoo.co.jp/a"))
         assertFalse(isAllowedExternalUrl("javascript:alert(1)"))
         assertFalse(isAllowedExternalUrl("https:///missing-host"))
+        assertFalse(isAllowedExternalUrl("https://user:secret@news.yahoo.co.jp/a"))
+        assertFalse(isAllowedExternalUrl("https://news.yahoo.co.jp:bad/a"))
+        assertFalse(isAllowedExternalUrl("https://news.yahoo.co.jp/a\nX-Test: x"))
+        assertTrue(isAllowedExternalUrl("https://news.yahoo.co.jp:443/a"))
     }
 }
