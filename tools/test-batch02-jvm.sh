@@ -54,6 +54,8 @@ trap 'rm -rf "$classes"' EXIT
   app/src/main/java/com/tksapec/ywidget/data/Models.kt \
   app/src/main/java/com/tksapec/ywidget/data/RainAlert.kt \
   app/src/main/java/com/tksapec/ywidget/data/RefreshPolicy.kt \
+  app/src/main/java/com/tksapec/ywidget/data/PersistedSettingsSafety.kt \
+  app/src/main/java/com/tksapec/ywidget/work/NewsFetchBatch.kt \
   app/src/main/java/com/tksapec/ywidget/network/HttpTransport.kt \
   app/src/main/java/com/tksapec/ywidget/network/JsonComplexity.kt \
   app/src/main/java/com/tksapec/ywidget/network/RssClient.kt \
@@ -61,6 +63,8 @@ trap 'rm -rf "$classes"' EXIT
   app/src/main/java/com/tksapec/ywidget/network/YahooRainClient.kt \
   app/src/test/java/com/tksapec/ywidget/data/RainAlertTest.kt \
   app/src/test/java/com/tksapec/ywidget/data/RefreshPolicyTest.kt \
+  app/src/test/java/com/tksapec/ywidget/data/PersistedSettingsSafetyTest.kt \
+  app/src/test/java/com/tksapec/ywidget/work/NewsFetchBatchTest.kt \
   app/src/test/java/com/tksapec/ywidget/network/ClientTransportTest.kt \
   app/src/test/java/com/tksapec/ywidget/network/HttpTransportTest.kt \
   app/src/test/java/com/tksapec/ywidget/network/RssClientTest.kt \
@@ -71,6 +75,8 @@ trap 'rm -rf "$classes"' EXIT
 "$JAVA_BIN" -cp "$classes:$runtime_cp" org.junit.runner.JUnitCore \
   com.tksapec.ywidget.data.RainAlertTest \
   com.tksapec.ywidget.data.RefreshPolicyTest \
+  com.tksapec.ywidget.data.PersistedSettingsSafetyTest \
+  com.tksapec.ywidget.work.NewsFetchBatchTest \
   com.tksapec.ywidget.network.ClientTransportTest \
   com.tksapec.ywidget.network.HttpTransportTest \
   com.tksapec.ywidget.network.RssClientTest \

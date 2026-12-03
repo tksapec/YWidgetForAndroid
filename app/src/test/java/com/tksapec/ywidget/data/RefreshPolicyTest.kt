@@ -74,6 +74,45 @@ class RefreshPolicyTest {
     }
 
     @Test
+    fun widgetWorkTeardownUsesCurrentPlacementCount() {
+        assertTrue(shouldTearDownWidgetWork(0))
+        assertFalse(shouldTearDownWidgetWork(1))
+        assertFalse(shouldTearDownWidgetWork(3))
+    }
+
+    @Test
+    fun newsAndWeatherDueStatesAreIndependent() {
+        val now = 10 * 60 * 60_000L
+        val recent = now - 10 * 60_000L
+        val stale = now - 70 * 60_000L
+        val weatherFreshNewsStale = WidgetSettings(
+            updateIntervalMinutes = 60,
+            newsUpdatedAtMillis = stale,
+            weatherEnabled = true,
+            weatherLocationMode = WeatherLocationMode.Fixed,
+            weatherUpdatedAtMillis = recent,
+        )
+        assertTrue(weatherFreshNewsStale.isNewsRefreshDue(now))
+        assertFalse(weatherFreshNewsStale.isWeatherRefreshDue(now))
+
+        val newsFreshWeatherStale = weatherFreshNewsStale.copy(
+            newsUpdatedAtMillis = recent,
+            weatherUpdatedAtMillis = stale,
+        )
+        assertFalse(newsFreshWeatherStale.isNewsRefreshDue(now))
+        assertTrue(newsFreshWeatherStale.isWeatherRefreshDue(now))
+
+        val newsOnlyPlan = planRefreshRequests(weatherFreshNewsStale, now, dueOnly = true)
+        assertEquals(RefreshRequestPlan(news = true, weather = false), newsOnlyPlan)
+        val weatherOnlyPlan = planRefreshRequests(newsFreshWeatherStale, now, dueOnly = true)
+        assertEquals(RefreshRequestPlan(news = false, weather = true), weatherOnlyPlan)
+        assertEquals(
+            RefreshRequestPlan(news = true, weather = true),
+            planRefreshRequests(newsFreshWeatherStale, now, dueOnly = false),
+        )
+    }
+
+    @Test
     fun externalUrlRequiresHttpsAndHost() {
         assertTrue(isAllowedExternalUrl("https://news.yahoo.co.jp/a"))
         assertFalse(isAllowedExternalUrl("http://news.yahoo.co.jp/a"))

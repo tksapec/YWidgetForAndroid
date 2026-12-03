@@ -2,36 +2,44 @@ package com.tksapec.ywidget.network
 
 import com.tksapec.ywidget.data.NewsCategory
 import com.tksapec.ywidget.data.NewsItem
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.net.URI
 import java.net.HttpURLConnection
 import java.net.URL
-import javax.xml.XMLConstants
 import javax.xml.parsers.SAXParserFactory
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.SAXException
+import org.xml.sax.XMLReader
+import org.xml.sax.ext.DefaultHandler2
 import org.xml.sax.helpers.DefaultHandler
+import kotlinx.coroutines.CancellationException
 
-class RssClient {
+class RssClient internal constructor(
+    private val xmlReaderProvider: () -> XMLReader = { createAndroidCompatibleXmlReader() },
+) {
     fun fetch(category: NewsCategory): List<NewsItem> {
-        return fetch(category, URL(category.rssUrl).openConnection() as HttpURLConnection)
+        return fetch(category) { url -> url.openConnection() as HttpURLConnection }
     }
 
-    internal fun fetch(category: NewsCategory, connection: HttpURLConnection): List<NewsItem> {
+    internal fun fetch(category: NewsCategory, connectionFactory: (URL) -> HttpURLConnection): List<NewsItem> {
         val items = try {
-            executeHttpRequest(URL(category.rssUrl), MAX_RSS_BYTES) { connection }.use { response ->
+            executeHttpRequest(URL(category.rssUrl), MAX_RSS_BYTES, connectionFactory).use { response ->
                 if (response.responseCode !in 200..299) throw RssHttpException(response.responseCode)
                 try { response.openBody().use { parse(it) } }
                 catch (_: ResponseTooLargeException) { throw RssResponseTooLargeException() }
             }
         } catch (error: RedirectException) {
-            connection.disconnect()
             throw RssRedirectException()
+        } catch (_: HttpProtocolException) {
+            throw RssParseException("RSS response encoding or compression is invalid")
         } catch (error: IOException) {
             if (error is RssException) throw error
-            connection.disconnect()
+            if (error is EOFException || error is java.util.zip.ZipException) {
+                throw RssParseException("RSS response compression is invalid")
+            }
             throw RssTransportException(error)
         }
         if (items.isEmpty()) throw EmptyRssException(category.name)
@@ -86,9 +94,11 @@ class RssClient {
             }
             val items = mutableListOf<NewsItem>()
             val parser = try {
-                secureXmlReader()
+                xmlReaderProvider()
+            } catch (error: CancellationException) {
+                throw error
             } catch (_: Exception) {
-                throw RssParseException("RSS parser security features are unavailable")
+                throw RssParseException("RSS parser is unavailable")
             }
             parser.contentHandler = object : DefaultHandler() {
                 private var insideItem = false
@@ -100,6 +110,9 @@ class RssClient {
                 private var depth = 0
                 private var activeField: String? = null
                 private var fieldText: StringBuilder? = null
+                private var fieldDepth = -1
+                private var itemDepth = -1
+                private var itemNamespace = ""
 
                 override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
                     depth++
@@ -110,17 +123,21 @@ class RssClient {
                             if (insideItem) throw SAXException("Nested RSS item")
                             if (++itemsSeen > MAX_RSS_ITEMS) throw SAXException("RSS item limit exceeded")
                             insideItem = true
+                            itemDepth = depth
+                            itemNamespace = uri.orEmpty()
                         }
-                        "title" -> if (insideItem) {
+                        "title" -> if (insideItem && depth == itemDepth + 1 && uri.orEmpty() == itemNamespace) {
                             if (titleSeen) throw SAXException("Duplicate RSS item title")
                             titleSeen = true
                             activeField = name
+                            fieldDepth = depth
                             fieldText = StringBuilder()
                         }
-                        "link" -> if (insideItem) {
+                        "link" -> if (insideItem && depth == itemDepth + 1 && uri.orEmpty() == itemNamespace) {
                             if (linkSeen) throw SAXException("Duplicate RSS item link")
                             linkSeen = true
                             activeField = name
+                            fieldDepth = depth
                             fieldText = StringBuilder()
                         }
                     }
@@ -129,19 +146,20 @@ class RssClient {
                 override fun characters(characters: CharArray, start: Int, length: Int) {
                     val text = fieldText ?: return
                     val fieldLimit = if (activeField == "title") MAX_RSS_FIELD_CHARS else MAX_RSS_URL_CHARS
-                    val remaining = fieldLimit + 1 - text.length
-                    if (remaining > 0) text.append(characters, start, minOf(length, remaining))
+                    if (length > fieldLimit - text.length) throw SAXException("RSS item field limit exceeded")
+                    text.append(characters, start, length)
                 }
 
                 override fun endElement(uri: String?, localName: String?, qName: String?) {
                     val name = localName.orEmpty().ifBlank { qName.orEmpty() }
-                    if (name == activeField) {
+                    if (depth == fieldDepth && name == activeField) {
                         val value = fieldText?.toString()?.trim()
                         if (name == "title") currentTitle = value else if (name == "link") currentLink = value
                         activeField = null
+                        fieldDepth = -1
                         fieldText = null
                     }
-                    if (name == "item") {
+                    if (insideItem && depth == itemDepth && name == "item" && uri.orEmpty() == itemNamespace) {
                         val title = currentTitle
                         val link = currentLink
                         if (!title.isNullOrBlank() && title.length <= MAX_RSS_FIELD_CHARS && !link.isNullOrBlank() &&
@@ -149,6 +167,8 @@ class RssClient {
                             items += NewsItem(title = title, url = link)
                         }
                         insideItem = false
+                        itemDepth = -1
+                        itemNamespace = ""
                         currentTitle = null
                         currentLink = null
                         titleSeen = false
@@ -160,14 +180,39 @@ class RssClient {
             parser.entityResolver = org.xml.sax.EntityResolver { _, _ ->
                 throw SAXException("External XML entities are prohibited")
             }
+            try {
+                parser.setFeature(EXTERNAL_GENERAL_ENTITIES, false)
+                parser.setFeature(EXTERNAL_PARAMETER_ENTITIES, false)
+                if (parser.getFeature(EXTERNAL_GENERAL_ENTITIES) || parser.getFeature(EXTERNAL_PARAMETER_ENTITIES)) {
+                    throw SAXException("External XML entities are enabled")
+                }
+                parser.setProperty(LEXICAL_HANDLER, object : DefaultHandler2() {
+                    override fun startDTD(name: String?, publicId: String?, systemId: String?) {
+                        throw SAXException("DOCTYPE declarations are prohibited")
+                    }
+                })
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                throw RssParseException("RSS parser security features are unavailable")
+            }
             parser.errorHandler = object : DefaultHandler() {
                 override fun error(error: org.xml.sax.SAXParseException) = throw error
                 override fun fatalError(error: org.xml.sax.SAXParseException) = throw error
             }
             parser.parse(InputSource(parserInput).apply { encoding = "UTF-8" })
-            if (bounded.consumedBytes == MAX_RSS_BYTES) bounded.read()
+            if (bounded.consumedBytes == MAX_RSS_BYTES) {
+                try {
+                    bounded.read()
+                } catch (error: ResponseTooLargeException) {
+                    throw error
+                } catch (error: IOException) {
+                    throw RssTransportException(error)
+                }
+            }
             return items
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             if (error is RssException) throw error
             if (bounded.oversized || error is ResponseTooLargeException || hasResponseTooLargeCause(error)) {
                 throw RssResponseTooLargeException()
@@ -195,25 +240,29 @@ class RssClient {
         } catch (_: Exception) { false }
     }
 
-    private fun secureXmlReader() = SAXParserFactory.newInstance().apply {
-        isNamespaceAware = true
-        setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
-        setFeature(DISALLOW_DOCTYPE, true)
-        setFeature(EXTERNAL_GENERAL_ENTITIES, false)
-        setFeature(EXTERNAL_PARAMETER_ENTITIES, false)
-        setFeature(LOAD_EXTERNAL_DTD, false)
-    }.newSAXParser().xmlReader
-
     companion object {
         private const val MAX_RSS_BYTES = 2L * 1024 * 1024
         private const val MAX_RSS_ITEMS = 200
         private const val MAX_XML_DEPTH = 64
         private const val MAX_RSS_FIELD_CHARS = 16 * 1024
         private const val MAX_RSS_URL_CHARS = 4 * 1024
-        private const val DISALLOW_DOCTYPE = "http://apache.org/xml/features/disallow-doctype-decl"
         private const val EXTERNAL_GENERAL_ENTITIES = "http://xml.org/sax/features/external-general-entities"
         private const val EXTERNAL_PARAMETER_ENTITIES = "http://xml.org/sax/features/external-parameter-entities"
-        private const val LOAD_EXTERNAL_DTD = "http://apache.org/xml/features/nonvalidating/load-external-dtd"
+        private const val LEXICAL_HANDLER = "http://xml.org/sax/properties/lexical-handler"
+
+        private fun createAndroidCompatibleXmlReader(): XMLReader {
+            val factory = SAXParserFactory.newInstance().apply {
+                isNamespaceAware = true
+                isValidating = false
+            }
+            val reader = factory.newSAXParser().xmlReader
+            reader.setFeature(EXTERNAL_GENERAL_ENTITIES, false)
+            reader.setFeature(EXTERNAL_PARAMETER_ENTITIES, false)
+            if (reader.getFeature(EXTERNAL_GENERAL_ENTITIES) || reader.getFeature(EXTERNAL_PARAMETER_ENTITIES)) {
+                throw SAXException("External XML entities are enabled")
+            }
+            return reader
+        }
     }
 }
 

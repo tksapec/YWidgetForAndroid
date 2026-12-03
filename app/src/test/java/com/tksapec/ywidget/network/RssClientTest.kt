@@ -4,7 +4,12 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.URL
 import com.tksapec.ywidget.data.NewsCategory
+import javax.xml.parsers.SAXParserFactory
+import org.xml.sax.SAXNotRecognizedException
+import org.xml.sax.XMLReader
+import org.xml.sax.helpers.XMLFilterImpl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -12,12 +17,17 @@ import org.junit.Test
 class RssClientTest {
     private val client = RssClient()
 
-    private class FakeRssConnection : HttpURLConnection(java.net.URL("https://example.com/rss")) {
-        var responseCodeValue = 200
+    private class FakeRssConnection(
+        url: URL = URL("https://example.com/rss"),
+        var responseCodeValue: Int = 200,
+        private val redirectLocation: String? = null,
+        private val body: ByteArray = RSS_BODY.toByteArray(),
+    ) : HttpURLConnection(url) {
         var responseCodeReadCount = 0
         var errorStreamRead = false
         var disconnected = false
         var inputFailure = false
+        var streamClosed = false
 
         override fun connect() = Unit
         override fun disconnect() {
@@ -38,10 +48,38 @@ class RssClientTest {
                     override fun read(): Int = throw IOException("upstream body must not be exposed")
                 }
             }
-            return ByteArrayInputStream(
-                "<rss><channel><item><title>Title</title><link>https://example.com/a</link></item></channel></rss>"
-                    .toByteArray(),
-            )
+            return object : ByteArrayInputStream(body) {
+                override fun close() {
+                    streamClosed = true
+                    super.close()
+                }
+            }
+        }
+        override fun getHeaderField(name: String): String? = if (name.equals("Location", true)) redirectLocation else null
+    }
+
+    private class AndroidApi35LikeReader(delegate: XMLReader) : XMLFilterImpl(delegate) {
+        val configuredFeatures = mutableMapOf<String, Boolean>()
+        var resolverInvocations = 0
+        var resolverInstalled = false
+
+        override fun setFeature(name: String, value: Boolean) {
+            if (name !in SUPPORTED_EXTERNAL_ENTITY_FEATURES || value) throw SAXNotRecognizedException(name)
+            configuredFeatures[name] = value
+            super.setFeature(name, value)
+        }
+
+        override fun getFeature(name: String): Boolean {
+            if (name !in SUPPORTED_EXTERNAL_ENTITY_FEATURES) throw SAXNotRecognizedException(name)
+            return configuredFeatures[name] ?: false
+        }
+
+        override fun setEntityResolver(resolver: org.xml.sax.EntityResolver?) {
+            resolverInstalled = resolver != null
+            super.setEntityResolver(if (resolver == null) null else org.xml.sax.EntityResolver { publicId, systemId ->
+                resolverInvocations++
+                resolver.resolveEntity(publicId, systemId)
+            })
         }
     }
 
@@ -49,7 +87,7 @@ class RssClientTest {
     fun fetchAppliesConnectionTimeoutsBeforeReadingResponse() {
         val connection = FakeRssConnection()
 
-        client.fetch(NewsCategory.Top, connection)
+        client.fetch(NewsCategory.Top) { connection }
 
         assertEquals(10_000, connection.connectTimeout)
         assertEquals(10_000, connection.readTimeout)
@@ -58,9 +96,9 @@ class RssClientTest {
 
     @Test
     fun nonSuccessResponseDoesNotReadErrorBodyAndDisconnects() {
-        val connection = FakeRssConnection().apply { responseCodeValue = 503 }
+        val connection = FakeRssConnection(responseCodeValue = 503)
 
-        val error = runCatching { client.fetch(NewsCategory.Top, connection) }.exceptionOrNull()
+        val error = runCatching { client.fetch(NewsCategory.Top) { connection } }.exceptionOrNull()
 
         assertTrue(!connection.errorStreamRead)
         assertEquals(1, connection.responseCodeReadCount)
@@ -77,7 +115,7 @@ class RssClientTest {
             inputFailure = true
         }
 
-        val error = runCatching { client.fetch(NewsCategory.Top, connection) }.exceptionOrNull()
+        val error = runCatching { client.fetch(NewsCategory.Top) { connection } }.exceptionOrNull()
 
         assertTrue(error is RssTransportException)
         assertTrue(connection.disconnected)
@@ -129,5 +167,121 @@ class RssClientTest {
         assertTrue(runCatching { client.parse(ByteArrayInputStream(duplicate.toByteArray())) }.exceptionOrNull() is RssParseException)
         val missing = "<rss><channel><item><title>One</title></item><item><link>https://example.com/b</link></item></channel></rss>"
         assertTrue(client.parse(ByteArrayInputStream(missing.toByteArray())).isEmpty())
+    }
+
+    @Test
+    fun androidApi35LikeSaxReaderAcceptsNamespacedRssWithoutApacheFeatures() {
+        val reader = AndroidApi35LikeReader(SAXParserFactory.newInstance().newSAXParser().xmlReader)
+        val androidApiCompatibleClient = RssClient { reader }
+        val xml = """<rss xmlns="http://purl.org/rss/1.0/"><channel><item><title>日本語 &amp; &#x898B;&#x51FA;&#x3057; <![CDATA[記事]]></title><link>https://example.com/a</link></item></channel></rss>"""
+
+        val items = androidApiCompatibleClient.parse(ByteArrayInputStream(xml.toByteArray()))
+
+        assertEquals("日本語 & 見出し 記事", items.single().title)
+        assertEquals(mapOf(EXTERNAL_GENERAL_ENTITIES to false, EXTERNAL_PARAMETER_ENTITIES to false), reader.configuredFeatures)
+        assertTrue(reader.resolverInstalled)
+        assertEquals(0, reader.resolverInvocations)
+    }
+
+    @Test
+    fun androidApi35LikeSaxReaderRejectsDoctypesBeforeExternalResolutionOrEntityExpansion() {
+        val payloads = listOf(
+            """<!DOCTYPE rss [<!ENTITY x "expanded">]><rss><channel><item><title>&x;</title><link>https://example.com/a</link></item></channel></rss>""",
+            """<!DOCTYPE rss SYSTEM "file:///not-opened"><rss><channel><item><title>external</title><link>https://example.com/a</link></item></channel></rss>""",
+            """<!DOCTYPE rss [<!ENTITY % p "<!ENTITY x 'nested'>">%p;]><rss><channel><item><title>&x;</title><link>https://example.com/a</link></item></channel></rss>""",
+            """<!DOCTYPE rss [<!ENTITY a "1234567890"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;"><!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">]><rss><channel><item><title>&c;</title><link>https://example.com/a</link></item></channel></rss>""",
+        )
+
+        for (xml in payloads) {
+            val reader = AndroidApi35LikeReader(SAXParserFactory.newInstance().newSAXParser().xmlReader)
+            val error = runCatching { RssClient { reader }.parse(ByteArrayInputStream(xml.toByteArray())) }.exceptionOrNull()
+            assertTrue("DOCTYPE accepted or parser error escaped: $error", error is RssParseException)
+            assertEquals(0, reader.resolverInvocations)
+        }
+    }
+
+    @Test
+    fun productionFetchCreatesFreshConnectionsPerRelativeAndAbsoluteRedirectHop() {
+        val initial = URL(NewsCategory.Top.rssUrl)
+        val first = FakeRssConnection(initial, responseCodeValue = 302, redirectLocation = "/rss/relative.xml")
+        val secondUrl = URL(initial, "/rss/relative.xml")
+        val second = FakeRssConnection(secondUrl, responseCodeValue = 307, redirectLocation = "https://news.yahoo.co.jp/rss/final.xml")
+        val finalUrl = URL("https://news.yahoo.co.jp/rss/final.xml")
+        val last = FakeRssConnection(finalUrl)
+        val connections = listOf(first, second, last)
+        val requestedUrls = mutableListOf<URL>()
+        var index = 0
+
+        val items = client.fetch(NewsCategory.Top) { url ->
+            requestedUrls += url
+            connections[index++]
+        }
+
+        assertEquals(listOf(initial, secondUrl, finalUrl), requestedUrls)
+        assertEquals(3, index)
+        assertEquals("Title", items.single().title)
+        assertTrue(connections.all { it.disconnected })
+        assertTrue(last.streamClosed)
+    }
+
+    @Test
+    fun productionFetchRejectsRedirectLoopAndDisconnectsEveryHop() {
+        val initial = URL(NewsCategory.Top.rssUrl)
+        val first = FakeRssConnection(initial, responseCodeValue = 302, redirectLocation = "/rss/next.xml")
+        val secondUrl = URL(initial, "/rss/next.xml")
+        val second = FakeRssConnection(secondUrl, responseCodeValue = 302, redirectLocation = initial.toExternalForm())
+        val connections = listOf(first, second)
+        var index = 0
+
+        val error = runCatching { client.fetch(NewsCategory.Top) { connections[index++] } }.exceptionOrNull()
+
+        assertTrue(error is RssRedirectException)
+        assertEquals(2, index)
+        assertTrue(connections.all { it.disconnected })
+    }
+
+    @Test
+    fun productionFetchRejectsCrossHostRedirectAndRedirectLimit() {
+        val initial = URL(NewsCategory.Top.rssUrl)
+        val crossHost = FakeRssConnection(initial, responseCodeValue = 302, redirectLocation = "https://example.com/rss.xml")
+        val crossHostError = runCatching { client.fetch(NewsCategory.Top) { crossHost } }.exceptionOrNull()
+        assertTrue(crossHostError is RssRedirectException)
+        assertTrue(crossHost.disconnected)
+
+        val hops = (0..5).map { i ->
+            val current = if (i == 0) initial else URL(initial, "/hop-$i.xml")
+            FakeRssConnection(current, responseCodeValue = 302, redirectLocation = "/hop-${i + 1}.xml")
+        }
+        var index = 0
+        val limitError = runCatching { client.fetch(NewsCategory.Top) { hops[index++] } }.exceptionOrNull()
+        assertTrue(limitError is RssRedirectException)
+        assertEquals(6, index)
+        assertTrue(hops.all { it.disconnected })
+    }
+
+    @Test
+    fun rssFieldsIgnoreNestedAndForeignNamespaceTitleElements() {
+        val xml = """<rss><channel><item><extension><title>wrong nested</title></extension><ext:title xmlns:ext="urn:extension">wrong foreign</ext:title><title>right</title><link>https://example.com/a</link></item></channel></rss>"""
+
+        val items = client.parse(ByteArrayInputStream(xml.toByteArray()))
+
+        assertEquals("right", items.single().title)
+    }
+
+    @Test
+    fun rssFieldOverflowIsRejectedEvenWhenTrimmingWouldHideIt() {
+        val hugeWhitespaceTitle = "ok" + " ".repeat((16 * 1024) + 2)
+        val xml = "<rss><channel><item><title>$hugeWhitespaceTitle</title><link>https://example.com/a</link></item></channel></rss>"
+
+        val error = runCatching { client.parse(ByteArrayInputStream(xml.toByteArray())) }.exceptionOrNull()
+
+        assertTrue(error is RssParseException)
+    }
+
+    companion object {
+        private const val EXTERNAL_GENERAL_ENTITIES = "http://xml.org/sax/features/external-general-entities"
+        private const val EXTERNAL_PARAMETER_ENTITIES = "http://xml.org/sax/features/external-parameter-entities"
+        private val SUPPORTED_EXTERNAL_ENTITY_FEATURES = setOf(EXTERNAL_GENERAL_ENTITIES, EXTERNAL_PARAMETER_ENTITIES)
+        private const val RSS_BODY = "<rss><channel><item><title>Title</title><link>https://example.com/a</link></item></channel></rss>"
     }
 }

@@ -111,7 +111,7 @@ class RainAlertWorker(
             }
 
             val points = buildRainProbePoints(guardedTarget.target.latitude, guardedTarget.target.longitude)
-            val observations = withContext(Dispatchers.IO) {
+            val observations = runInterruptibleNetworkCall {
                 YahooRainClient(clientId).fetch(points)
             }
             val evaluatedAt = System.currentTimeMillis()

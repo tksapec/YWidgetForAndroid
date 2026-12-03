@@ -41,6 +41,7 @@ import com.tksapec.ywidget.data.hasStaleRefreshState
 import com.tksapec.ywidget.data.isRefreshDue
 import com.tksapec.ywidget.data.isRetryableHttpStatus
 import com.tksapec.ywidget.data.needsRefreshStateCleanupAfterFinish
+import com.tksapec.ywidget.data.planRefreshRequests
 import com.tksapec.ywidget.data.refreshDiagnosticSummary
 import com.tksapec.ywidget.data.resolveWorkerRefreshGeneration
 import com.tksapec.ywidget.data.shouldRetryTransientFailure
@@ -62,8 +63,6 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -102,67 +101,53 @@ class RefreshWorker(
 
             withContext(Dispatchers.IO) {
                 val settings = preferences.currentSettings()
+                val refreshDueOnly = inputData.getBoolean(REFRESH_DUE_ONLY_INPUT_KEY, false)
+                val nowMillis = System.currentTimeMillis()
+                val requestPlan = planRefreshRequests(settings, nowMillis, refreshDueOnly)
                 val rssClient = RssClient()
-                val categoryResults: List<kotlin.Result<List<NewsItem>>> =
-                    withTimeoutOrNull(NEWS_TOTAL_TIMEOUT_MILLIS) {
-                        coroutineScope {
-                            settings.selectedCategories.map { category ->
-                                async(Dispatchers.IO) {
-                                    try {
-                                        kotlin.Result.success(
-                                            withTimeoutOrNull(NEWS_CATEGORY_TIMEOUT_MILLIS) {
-                                                kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
-                                                    rssClient.fetch(category)
-                                                }
-                                            } ?: throw SocketTimeoutException(
-                                                "RSS category timeout: ${category.name}",
-                                            ),
-                                        )
-                                    } catch (error: CancellationException) {
-                                        throw error
-                                    } catch (error: Exception) {
-                                        kotlin.Result.failure(error)
-                                    }
-                                }
-                            }.map { it.await() }
-                        }
-                    } ?: settings.selectedCategories.map {
-                        kotlin.Result.failure(SocketTimeoutException("RSS total timeout"))
+                if (requestPlan.news) {
+                    val categoryResults: List<kotlin.Result<List<NewsItem>>> = fetchNewsBatchPreservingPartial(
+                        categories = settings.selectedCategories.toList(),
+                        categoryTimeoutMillis = NEWS_CATEGORY_TIMEOUT_MILLIS,
+                        totalTimeoutMillis = NEWS_TOTAL_TIMEOUT_MILLIS,
+                    ) { category ->
+                        kotlinx.coroutines.runInterruptible(Dispatchers.IO) { rssClient.fetch(category) }
                     }
 
-                val newsSummary = summarizeNewsFetchResults(categoryResults)
-                val newsOutcome = classifyNewsRefresh(newsSummary)
+                    val newsSummary = summarizeNewsFetchResults(categoryResults)
+                    val newsOutcome = classifyNewsRefresh(newsSummary)
 
-                if (newsSummary.hasNews) {
-                    preferences.saveNews(
-                        news = newsSummary.news,
-                        updatedAtMillis = System.currentTimeMillis(),
-                        warningMessage = PARTIAL_NEWS_ERROR_MESSAGE.takeIf {
-                            newsSummary.failedCategoryCount > 0
-                        },
-                        expectedGeneration = expectedGeneration,
-                    )
-                    logRefreshState("after saveNews", preferences)
-                    safeUpdateAll(applicationContext)
-                    if (newsOutcome.result != RefreshResult.Success) {
+                    if (newsSummary.hasNews) {
+                        preferences.saveNews(
+                            news = newsSummary.news,
+                            updatedAtMillis = System.currentTimeMillis(),
+                            warningMessage = PARTIAL_NEWS_ERROR_MESSAGE.takeIf {
+                                newsSummary.failedCategoryCount > 0
+                            },
+                            expectedGeneration = expectedGeneration,
+                        )
+                        logRefreshState("after saveNews", preferences)
+                        safeUpdateAll(applicationContext)
+                        if (newsOutcome.result != RefreshResult.Success) {
+                            finalRefreshResult = newsOutcome.result
+                            finalRefreshMessage = newsOutcome.message
+                        }
+                        if (newsSummary.failures.any { isTransientFailure(it) }) retryNeeded = true
+                    } else {
+                        preferences.saveNewsError(
+                            message = "\u30CB\u30E5\u30FC\u30B9\u53D6\u5F97\u5931\u6557",
+                            expectedGeneration = expectedGeneration,
+                        )
+                        logRefreshState("after saveNewsError", preferences)
+                        safeUpdateAll(applicationContext)
                         finalRefreshResult = newsOutcome.result
                         finalRefreshMessage = newsOutcome.message
+                        retryNeeded = newsSummary.failures.isEmpty() ||
+                            newsSummary.failures.any { isTransientFailure(it) }
                     }
-                    if (newsSummary.failures.any { isTransientFailure(it) }) retryNeeded = true
-                } else {
-                    preferences.saveNewsError(
-                        message = "\u30CB\u30E5\u30FC\u30B9\u53D6\u5F97\u5931\u6557",
-                        expectedGeneration = expectedGeneration,
-                    )
-                    logRefreshState("after saveNewsError", preferences)
-                    safeUpdateAll(applicationContext)
-                    finalRefreshResult = newsOutcome.result
-                    finalRefreshMessage = newsOutcome.message
-                    retryNeeded = newsSummary.failures.isEmpty() ||
-                        newsSummary.failures.any { isTransientFailure(it) }
                 }
 
-                if (settings.weatherEnabled && settings.weatherLocationMode != WeatherLocationMode.Disabled) {
+                if (requestPlan.weather) {
                     preferences.updateWeatherRefreshing(true, expectedGeneration)
                     if (shouldRedrawWhenWeatherRefreshStarts(settings)) {
                         safeUpdateAll(applicationContext)
@@ -488,6 +473,7 @@ class RefreshWorker(
         private const val NEWS_CATEGORY_TIMEOUT_MILLIS = 12_000L
         private const val NEWS_TOTAL_TIMEOUT_MILLIS = 20_000L
         private const val INVALID_GENERATION = -1L
+        private const val REFRESH_DUE_ONLY_INPUT_KEY = "refresh_due_only"
         private val enqueueCoordinator = RefreshEnqueueCoordinator()
 
         suspend fun enqueueImmediateByUser(context: Context) {
@@ -515,9 +501,15 @@ class RefreshWorker(
             context: Context,
             existingWorkPolicy: ExistingWorkPolicy,
             refreshGeneration: Long,
+            dueOnly: Boolean = false,
         ) {
             val request = OneTimeWorkRequestBuilder<RefreshWorker>()
-                .setInputData(workDataOf(REFRESH_GENERATION_INPUT_KEY to refreshGeneration))
+                .setInputData(
+                    workDataOf(
+                        REFRESH_GENERATION_INPUT_KEY to refreshGeneration,
+                        REFRESH_DUE_ONLY_INPUT_KEY to dueOnly,
+                    ),
+                )
                 .setConstraints(networkConstraints())
                 .setBackoffCriteria(BackoffPolicy.LINEAR, BACKOFF_MINUTES, TimeUnit.MINUTES)
                 .apply {
@@ -545,7 +537,18 @@ class RefreshWorker(
                     } else {
                         settings.refreshGeneration
                     }
-                    enqueueImmediate(context, policy, refreshGeneration)
+                    enqueueRefreshWithRecovery(
+                        replaceExistingWork = policy == ExistingWorkPolicy.REPLACE,
+                        restoreQueuedState = {
+                            preferences.finishRefreshIfGeneration(
+                                expectedGeneration = refreshGeneration,
+                                result = RefreshResult.Failed,
+                                message = "更新予約失敗",
+                            )
+                        },
+                    ) {
+                        enqueueImmediate(context, policy, refreshGeneration, dueOnly = true)
+                    }
                 }
             }
         }

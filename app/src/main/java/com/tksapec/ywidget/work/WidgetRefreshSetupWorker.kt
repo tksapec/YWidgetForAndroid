@@ -12,6 +12,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.await
 import com.tksapec.ywidget.data.WidgetPreferences
+import com.tksapec.ywidget.data.shouldTearDownWidgetWork
 import com.tksapec.ywidget.widget.safeUpdateAll
 import kotlinx.coroutines.CancellationException
 
@@ -22,14 +23,17 @@ class WidgetRefreshSetupWorker(
     override suspend fun doWork(): Result {
         val context = applicationContext
         return try {
-            if (inputData.getBoolean(INPUT_WIDGETS_DISABLED, false)) {
+            val placedWidgetCount = placedWidgetIds(context).size
+            if (shouldTearDownWidgetWork(placedWidgetCount)) {
+                RefreshWorker.cancelAll(context)
                 RainAlertWorker.cancelAndAwait(context)
                 WidgetPreferences(context).clearRefreshState()
                 safeUpdateAll(context)
                 return Result.success()
             }
 
-            if (placedWidgetIds(context).isEmpty()) return Result.success()
+            // Broadcast inputs may have waited in the setup queue while a widget was re-added.
+            // Current placement is authoritative; a stale disabled event must not clear its work.
 
             RefreshWorker.schedulePeriodicFromSettings(context)
             if (inputData.getBoolean(INPUT_REFRESH_IMMEDIATELY, false)) {
@@ -54,17 +58,15 @@ class WidgetRefreshSetupWorker(
         private const val TAG = "WidgetRefreshSetup"
         private const val UNIQUE_WORK = "ywidget_refresh_setup"
         private const val INPUT_REFRESH_IMMEDIATELY = "refresh_immediately"
-        private const val INPUT_WIDGETS_DISABLED = "widgets_disabled"
 
-        internal fun buildSetupInput(refreshImmediately: Boolean, widgetsDisabled: Boolean): Data =
+        internal fun buildSetupInput(refreshImmediately: Boolean): Data =
             androidx.work.workDataOf(
                 INPUT_REFRESH_IMMEDIATELY to refreshImmediately,
-                INPUT_WIDGETS_DISABLED to widgetsDisabled,
             )
 
-        fun enqueue(context: Context, refreshImmediately: Boolean, widgetsDisabled: Boolean = false) {
+        fun enqueue(context: Context, refreshImmediately: Boolean) {
             val request = OneTimeWorkRequestBuilder<WidgetRefreshSetupWorker>()
-                .setInputData(buildSetupInput(refreshImmediately, widgetsDisabled))
+                .setInputData(buildSetupInput(refreshImmediately))
                 .build()
             WorkManager.getInstance(context.applicationContext)
                 .enqueueUniqueWork(UNIQUE_WORK, ExistingWorkPolicy.APPEND_OR_REPLACE, request)

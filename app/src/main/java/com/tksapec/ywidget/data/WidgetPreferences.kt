@@ -34,7 +34,8 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         )
         val newsJson = preferences[Keys.newsJson].orEmpty()
         val news = runCatching {
-            if (newsJson.isBlank()) emptyList() else json.decodeFromString<List<NewsItem>>(newsJson)
+            if (newsJson.isBlank() || newsJson.length > MAX_PERSISTED_NEWS_JSON_CHARS) emptyList()
+            else json.decodeFromString<List<NewsItem>>(newsJson)
         }.getOrDefault(emptyList())
         val launcherAppSlots = decodeLauncherAppSlots(
             slotsJson = preferences[Keys.launcherAppSlotsJson],
@@ -87,7 +88,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             lastCurrentLocationLabel = preferences[Keys.lastCurrentLocationLabel],
             lastCurrentLocationAtMillis = preferences[Keys.lastCurrentLocationAtMillis] ?: 0L,
             launcherAppSlots = launcherAppSlots,
-        )
+        ).sanitizePersistedValues()
     }
 
     suspend fun currentSettings(): WidgetSettings = settingsFlow.first()

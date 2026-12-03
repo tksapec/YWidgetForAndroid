@@ -638,7 +638,7 @@ class YWidgetReceiver : GlanceAppWidgetReceiver() {
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
         RefreshWorker.cancelAll(context.applicationContext)
-        WidgetRefreshSetupWorker.enqueue(context, refreshImmediately = false, widgetsDisabled = true)
+        WidgetRefreshSetupWorker.enqueue(context, refreshImmediately = false)
     }
 
     override fun onReceive(context: Context, intent: Intent) {

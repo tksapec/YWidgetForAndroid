@@ -142,15 +142,26 @@ fun summarizeNewsFetchResults(results: List<Result<List<NewsItem>>>): NewsFetchS
 fun WidgetSettings.isRefreshDue(now: Long): Boolean = isRefreshDue(now, scheduledTick = false)
 
 internal fun WidgetSettings.isRefreshDue(now: Long, scheduledTick: Boolean): Boolean {
+    return isNewsRefreshDue(now, scheduledTick) || isWeatherRefreshDue(now, scheduledTick)
+}
+
+internal fun WidgetSettings.isNewsRefreshDue(now: Long, scheduledTick: Boolean = false): Boolean {
     if (scheduledTick && (refreshQueued || newsRefreshing || weatherRefreshing)) return false
     val intervalMillis = updateIntervalMinutes.coerceAtLeast(1L).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
     val scheduledIntervalDue = scheduledTick && lastRefreshStartedAtMillis > 0L &&
         now >= lastRefreshStartedAtMillis && now - lastRefreshStartedAtMillis >= intervalMillis
-    val newsDue = newsUpdatedAtMillis <= 0L ||
+    return newsUpdatedAtMillis <= 0L ||
         newsUpdatedAtMillis > now ||
         scheduledIntervalDue ||
         now - newsUpdatedAtMillis >= intervalMillis
-    val weatherDue = weatherEnabled &&
+}
+
+internal fun WidgetSettings.isWeatherRefreshDue(now: Long, scheduledTick: Boolean = false): Boolean {
+    if (scheduledTick && (refreshQueued || newsRefreshing || weatherRefreshing)) return false
+    val intervalMillis = updateIntervalMinutes.coerceAtLeast(1L).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
+    val scheduledIntervalDue = scheduledTick && lastRefreshStartedAtMillis > 0L &&
+        now >= lastRefreshStartedAtMillis && now - lastRefreshStartedAtMillis >= intervalMillis
+    return weatherEnabled &&
         weatherLocationMode != WeatherLocationMode.Disabled &&
         (
             weatherUpdatedAtMillis <= 0L ||
@@ -158,7 +169,20 @@ internal fun WidgetSettings.isRefreshDue(now: Long, scheduledTick: Boolean): Boo
                 scheduledIntervalDue ||
                 now - weatherUpdatedAtMillis >= intervalMillis
             )
-    return newsDue || weatherDue
+}
+
+internal data class RefreshRequestPlan(val news: Boolean, val weather: Boolean)
+
+internal fun planRefreshRequests(
+    settings: WidgetSettings,
+    nowMillis: Long,
+    dueOnly: Boolean,
+): RefreshRequestPlan {
+    val weatherConfigured = settings.weatherEnabled && settings.weatherLocationMode != WeatherLocationMode.Disabled
+    return RefreshRequestPlan(
+        news = !dueOnly || settings.isNewsRefreshDue(nowMillis),
+        weather = weatherConfigured && (!dueOnly || settings.isWeatherRefreshDue(nowMillis)),
+    )
 }
 
 fun WidgetSettings.isNewsRefreshingActive(now: Long): Boolean {

@@ -18,6 +18,28 @@ internal class ResponseTooLargeException : IOException("HTTP response exceeded i
 internal class RedirectException(message: String) : RuntimeException(message)
 internal class HttpProtocolException(message: String) : RuntimeException(message)
 
+private class SourceTrackingInputStream(input: InputStream, private val expectedBytes: Long) : FilterInputStream(input) {
+    var lastFailure: IOException? = null
+        private set
+    private var bytesRead = 0L
+
+    override fun read(): Int = try {
+        super.read().also { value -> if (value >= 0) bytesRead++ else recordTruncation() }
+    } catch (error: IOException) { lastFailure = error; throw error }
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int = try {
+        super.read(buffer, offset, length).also { count -> if (count > 0) bytesRead += count else if (count < 0) recordTruncation() }
+    } catch (error: IOException) { lastFailure = error; throw error }
+    override fun skip(count: Long): Long = try {
+        super.skip(count).also { bytesRead += it }
+    } catch (error: IOException) { lastFailure = error; throw error }
+
+    private fun recordTruncation() {
+        if (expectedBytes >= 0L && bytesRead < expectedBytes) {
+            lastFailure = java.io.EOFException("HTTP response ended before declared content length")
+        }
+    }
+}
+
 internal class BoundedInputStream(input: InputStream, private val maxBytes: Long) : FilterInputStream(input) {
     private var bytesRead = 0L
     internal val consumedBytes: Long get() = bytesRead
@@ -83,7 +105,8 @@ internal class HttpResponse(
         if (encodings.any { it != "gzip" } || encodings.size > 1) {
             throw HttpProtocolException("Unsupported HTTP content encoding")
         }
-        val budgeted = object : FilterInputStream(connection.inputStream) {
+        val source = SourceTrackingInputStream(connection.inputStream, connection.contentLengthLong)
+        val budgeted = object : FilterInputStream(source) {
             private fun checkBudget() {
                 val remainingMillis = (deadlineNanos - System.nanoTime()) / 1_000_000L
                 if (remainingMillis <= 0L) throw java.net.SocketTimeoutException("HTTP request budget exceeded")
@@ -97,12 +120,32 @@ internal class HttpResponse(
             if (encodings.singleOrNull() == "gzip") GZIPInputStream(budgeted) else budgeted
         } catch (error: IOException) {
             try { budgeted.close() } catch (closeError: IOException) { error.addSuppressed(closeError) }
+            if (encodings.singleOrNull() == "gzip" && isMalformedCompression(error, source.lastFailure)) {
+                throw HttpProtocolException("Invalid compressed HTTP response")
+            }
             throw error
         }
-        return BoundedInputStream(decoded, maxBytes)
+        val checkedDecoded = if (encodings.singleOrNull() == "gzip") object : FilterInputStream(decoded) {
+            override fun read(): Int = try { super.read() } catch (error: IOException) {
+                if (isMalformedCompression(error, source.lastFailure)) throw HttpProtocolException("Invalid compressed HTTP response")
+                throw error
+            }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int = try { super.read(buffer, offset, length) } catch (error: IOException) {
+                if (isMalformedCompression(error, source.lastFailure)) throw HttpProtocolException("Invalid compressed HTTP response")
+                throw error
+            }
+            override fun skip(count: Long): Long = try { super.skip(count) } catch (error: IOException) {
+                if (isMalformedCompression(error, source.lastFailure)) throw HttpProtocolException("Invalid compressed HTTP response")
+                throw error
+            }
+        } else decoded
+        return BoundedInputStream(checkedDecoded, maxBytes)
     }
     override fun close() { connection.disconnect() }
 }
+
+private fun isMalformedCompression(error: IOException, sourceFailure: IOException?): Boolean =
+    sourceFailure == null && (error is java.util.zip.ZipException || error is java.io.EOFException)
 
 internal fun executeHttpRequest(
     initialUrl: URL,

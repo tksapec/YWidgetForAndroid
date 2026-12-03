@@ -5,8 +5,10 @@ import com.tksapec.ywidget.data.RAIN_CENTER_PROBE_ID
 import com.tksapec.ywidget.data.RainProbePoint
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.zip.GZIPOutputStream
@@ -20,12 +22,12 @@ class ClientTransportTest {
         val end = "</channel></rss>"
         val body = fit(inner, end, RSS_LIMIT)
         val exactConnection = MemoryConnection(URL(NewsCategory.Top.rssUrl), body)
-        assertEquals(1, RssClient().fetch(NewsCategory.Top, exactConnection).size)
+        assertEquals(1, RssClient().fetch(NewsCategory.Top) { exactConnection }.size)
         assertTrue(exactConnection.disconnected)
         assertTrue(exactConnection.streamClosed)
 
         val overConnection = MemoryConnection(URL(NewsCategory.Top.rssUrl), body + byteArrayOf(' '.code.toByte()))
-        assertTrue(runCatching { RssClient().fetch(NewsCategory.Top, overConnection) }.exceptionOrNull() is RssResponseTooLargeException)
+        assertTrue(runCatching { RssClient().fetch(NewsCategory.Top) { overConnection } }.exceptionOrNull() is RssResponseTooLargeException)
         assertTrue(overConnection.disconnected)
         assertTrue(overConnection.streamClosed)
     }
@@ -74,6 +76,35 @@ class ClientTransportTest {
         assertTrue(runCatching { YahooRainClient("test-client") { invalidGzip }.fetch(points) }.exceptionOrNull() is YahooRainParseException)
         assertTrue(invalidGzip.disconnected)
         assertTrue(invalidGzip.streamClosed)
+
+        val truncated = MemoryConnection(
+            URL("https://map.yahooapis.jp/weather/V1/place"),
+            byteArrayOf(0x1f, 0x8b.toByte(), 0x08),
+            encoding = "gzip",
+            declaredLength = 20,
+        )
+        assertTrue(runCatching { YahooRainClient("test-client") { truncated }.fetch(points) }.exceptionOrNull() is YahooRainTransportException)
+        assertTrue(truncated.disconnected)
+    }
+
+    @Test fun yahooInterruptedIoKeepsRetryableTypeWithoutLeakingRequestUrl() {
+        val points = listOf(RainProbePoint(RAIN_CENTER_PROBE_ID, 35.0, 135.0, true))
+        val failure = InterruptedIOException("https://map.yahooapis.jp/weather/V1/place?appid=private-token")
+        val connection = object : HttpURLConnection(URL("https://map.yahooapis.jp/weather/V1/place")) {
+            override fun connect() = Unit
+            override fun disconnect() = Unit
+            override fun usingProxy() = false
+            override fun getResponseCode() = 200
+            override fun getInputStream(): InputStream = object : InputStream() {
+                override fun read(): Int = throw failure
+            }
+        }
+
+        val error = runCatching { YahooRainClient("private-token") { connection }.fetch(points) }.exceptionOrNull()
+        assertTrue(error is IOException)
+        assertTrue(error !is YahooRainParseException)
+        assertTrue(!error?.message.orEmpty().contains("private-token"))
+        assertTrue(!error?.message.orEmpty().contains("map.yahooapis.jp"))
     }
 
     private class MemoryConnection(

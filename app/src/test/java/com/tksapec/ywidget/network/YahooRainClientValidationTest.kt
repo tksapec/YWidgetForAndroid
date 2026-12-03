@@ -120,6 +120,23 @@ class YahooRainClientValidationTest {
         assertEquals("Yahoo rain Weather item has invalid Rainfall", error?.message)
     }
 
+    @Test fun malformedWeatherFieldsBecomeFixedParseErrors() {
+        val malformedDate = response(
+            feature("135.000000,35.000000", type = "observation").replace("\"Date\":\"202608230900\"", "\"Date\":{}"),
+            feature("134.970000,35.000000", type = "forecast"),
+        )
+        assertTrue(runCatching { YahooRainClient("client-id").parseRainObservations(malformedDate, points) }
+            .exceptionOrNull() is YahooRainParseException)
+    }
+
+    @Test fun equivalentDatelineCoordinatesMatchRequestedProbe() {
+        val datelinePoint = listOf(RainProbePoint(RAIN_CENTER_PROBE_ID, latitude = 0.0, longitude = 180.0, isCenter = true))
+        val observations = YahooRainClient("client-id").parseRainObservations(
+            response(feature("-180.000000,0.000000", type = "observation")), datelinePoint,
+        )
+        assertEquals(RAIN_CENTER_PROBE_ID, observations.single().probeId)
+    }
+
     @Test fun yahooJsonNestingIsBoundedBeforeParsing() {
         val nested = "{".repeat(65) + "0" + "}".repeat(65)
         val error = runCatching { YahooRainClient("client-id").parseRainObservations(nested, points) }.exceptionOrNull()

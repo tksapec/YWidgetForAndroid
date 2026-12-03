@@ -38,6 +38,8 @@ internal fun isRetryableHttpStatus(statusCode: Int): Boolean {
     return statusCode == 408 || statusCode == 429 || statusCode in 500..599
 }
 
+internal fun shouldTearDownWidgetWork(placedWidgetCount: Int): Boolean = placedWidgetCount == 0
+
 internal fun shouldRetryTransientFailure(
     retryNeeded: Boolean,
     runAttemptCount: Int,

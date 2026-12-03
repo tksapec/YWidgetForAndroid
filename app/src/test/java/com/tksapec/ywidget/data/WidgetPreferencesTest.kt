@@ -16,6 +16,47 @@ import org.junit.Test
 
 class WidgetPreferencesTest {
     @Test
+    fun corruptPersistedCacheValuesAreSafelyOmittedWithoutClearingPreferences() = withPreferences { preferences ->
+        preferences.saveNews(
+            news = listOf(
+                NewsItem("valid", "https://example.com/valid"),
+                NewsItem("invalid", "file:///private/path"),
+            ),
+            updatedAtMillis = 2_000L,
+        )
+        preferences.saveWeather(
+            code = 1,
+            temperatureCelsius = Double.NaN,
+            locationLabel = "東京",
+            updatedAtMillis = 2_000L,
+        )
+        preferences.saveCurrentLocation(
+            latitude = 95.0,
+            longitude = Double.POSITIVE_INFINITY,
+            label = "invalid",
+            locationAtMillis = 2_000L,
+        )
+        preferences.saveRainAlert(
+            RainAlertState(
+                level = RainAlertLevel.Raining,
+                rainfallMmPerHour = Double.NaN,
+                updatedAtMillis = 2_000L,
+            ),
+        )
+
+        val settings = preferences.currentSettings()
+
+        assertEquals(listOf(NewsItem("valid", "https://example.com/valid")), settings.news)
+        assertEquals(2_000L, settings.newsUpdatedAtMillis)
+        assertNull(settings.temperatureCelsius)
+        assertEquals(1, settings.weatherCode)
+        assertNull(settings.lastCurrentLatitude)
+        assertNull(settings.lastCurrentLongitude)
+        assertNull(settings.rainAlertRainfallMmPerHour)
+        assertEquals(2_000L, settings.rainAlertUpdatedAtMillis)
+    }
+
+    @Test
     fun finishRefreshClearsAllActiveFlagsAndStoresCompletion() = withPreferences { preferences ->
         val generation = preferences.updateRefreshQueued(true)
         assertTrue(preferences.markRefreshRunning(generation, startedAtMillis = 1_000L))

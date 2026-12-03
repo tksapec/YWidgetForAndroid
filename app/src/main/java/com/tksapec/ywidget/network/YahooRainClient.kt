@@ -41,13 +41,16 @@ internal class YahooRainClient(
                 if (responseCode !in 200..299) throw YahooRainHttpException(responseCode)
                 val body = try { response.openBody().bufferedReader(Charsets.UTF_8).use { it.readText() } }
                 catch (_: ResponseTooLargeException) { throw YahooRainResponseTooLargeException() }
+                catch (_: HttpProtocolException) { throw YahooRainParseException("Yahoo rain response encoding or compression is invalid") }
                 catch (_: java.util.zip.ZipException) { throw YahooRainParseException("Yahoo rain response compression is invalid") }
                 parseRainObservations(body, points)
             }
         } catch (error: YahooRainException) {
             throw error
+        } catch (_: HttpProtocolException) {
+            throw YahooRainParseException("Yahoo rain response compression is invalid")
         } catch (error: IOException) {
-            if (error is java.io.InterruptedIOException) throw error
+            if (error is java.io.InterruptedIOException) throw IOException("Yahoo rain request interrupted or timed out")
             throw YahooRainTransportException()
         }
     }
@@ -135,12 +138,12 @@ internal class YahooRainClient(
                 } catch (error: Exception) {
                     throw YahooRainParseException("Yahoo rain Weather item is invalid", error)
                 }
-                val type = when (item["Type"]?.jsonPrimitive?.contentOrNull) {
+                val type = when (safeString(item["Type"])) {
                     "observation" -> RainObservationType.Observation
                     "forecast" -> RainObservationType.Forecast
                     else -> return@mapNotNull null
                 }
-                val date = item["Date"]?.jsonPrimitive?.contentOrNull
+                val date = safeString(item["Date"])
                     ?: throw YahooRainParseException("Yahoo rain Weather item has no Date")
                 val rainfall = try {
                     item["Rainfall"]?.jsonPrimitive?.doubleOrNull
@@ -188,13 +191,28 @@ internal class YahooRainClient(
     ): RainProbePoint? {
         val nearest = points.minByOrNull { point ->
             val latitudeDelta = point.latitude - latitude
-            val longitudeDelta = point.longitude - longitude
+            val longitudeDelta = shortestLongitudeDelta(point.longitude, longitude)
             latitudeDelta * latitudeDelta + longitudeDelta * longitudeDelta
         } ?: return null
         val latitudeDelta = nearest.latitude - latitude
-        val longitudeDelta = nearest.longitude - longitude
+        val longitudeDelta = shortestLongitudeDelta(nearest.longitude, longitude)
         val distanceSquared = latitudeDelta * latitudeDelta + longitudeDelta * longitudeDelta
         return nearest.takeIf { distanceSquared <= PROBE_MATCH_TOLERANCE_DEGREES * PROBE_MATCH_TOLERANCE_DEGREES }
+    }
+
+    private fun shortestLongitudeDelta(first: Double, second: Double): Double {
+        val delta = (first - second) % 360.0
+        return when {
+            delta > 180.0 -> delta - 360.0
+            delta < -180.0 -> delta + 360.0
+            else -> delta
+        }
+    }
+
+    private fun safeString(value: kotlinx.serialization.json.JsonElement?): String? = try {
+        value?.jsonPrimitive?.contentOrNull
+    } catch (_: Exception) {
+        null
     }
 
     private fun parseYahooDate(value: String): Long {

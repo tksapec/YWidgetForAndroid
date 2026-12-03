@@ -40,6 +40,7 @@ class WeatherClient(
             if (response.responseCode !in 200..299) throw WeatherHttpException(response.responseCode)
             val body = try { response.openBody().bufferedReader(Charsets.UTF_8).use { it.readText() } }
             catch (_: ResponseTooLargeException) { throw WeatherResponseTooLargeException() }
+            catch (_: HttpProtocolException) { throw WeatherDataException("Weather response encoding or compression is invalid") }
             catch (_: java.util.zip.ZipException) { throw WeatherDataException("Weather response compression is invalid") }
             parseCurrentWeather(body, clockMillis())
         }
