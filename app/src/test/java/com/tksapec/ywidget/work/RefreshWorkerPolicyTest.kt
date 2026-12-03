@@ -10,6 +10,7 @@ import com.tksapec.ywidget.work.shouldRunWidgetRefreshSetup
 import com.tksapec.ywidget.network.EmptyRssException
 import com.tksapec.ywidget.network.RssHttpException
 import com.tksapec.ywidget.network.RssParseException
+import com.tksapec.ywidget.network.WeatherHttpException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -206,7 +207,8 @@ class RefreshWorkerPolicyTest {
         assertTrue(isTransientFailure(RssHttpException(500)))
         assertTrue(isTransientFailure(RssHttpException(429)))
         assertTrue(isTransientFailure(SocketTimeoutException("timeout")))
-        assertTrue(isTransientFailure(IllegalStateException("Weather request failed: HTTP 503")))
+        assertTrue(isTransientFailure(WeatherHttpException(503)))
+        assertFalse(isTransientFailure(IllegalStateException("Weather request failed: HTTP 503")))
     }
 
     @Test

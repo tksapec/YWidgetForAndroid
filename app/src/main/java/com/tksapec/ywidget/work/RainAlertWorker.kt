@@ -36,11 +36,11 @@ import com.tksapec.ywidget.data.WidgetSettings
 import com.tksapec.ywidget.data.buildRainProbePoints
 import com.tksapec.ywidget.data.evaluateRainAlert
 import com.tksapec.ywidget.data.freshLocationTimestampOrNull
-import com.tksapec.ywidget.data.isRetryableHttpStatus
 import com.tksapec.ywidget.data.shouldRetryTransientFailure
 import com.tksapec.ywidget.network.YahooRainClient
 import com.tksapec.ywidget.network.YahooRainHttpException
 import com.tksapec.ywidget.network.YahooRainParseException
+import com.tksapec.ywidget.network.isTransientNetworkFailure
 import com.tksapec.ywidget.widget.YWidgetReceiver
 import com.tksapec.ywidget.widget.safeUpdateAll
 import java.io.IOException
@@ -136,9 +136,9 @@ class RainAlertWorker(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            Log.w(TAG, "Yahoo rain refresh failed", error)
+            Log.w(TAG, "Yahoo rain refresh failed (${error.javaClass.simpleName})")
             val savedError = preferences.saveRainAlertError(
-                error.message?.take(160) ?: error.javaClass.simpleName,
+                safeRainAlertErrorMessage(error),
                 writeGuard,
             )
             if (savedError) safeUpdateAll(applicationContext)
@@ -252,7 +252,7 @@ class RainAlertWorker(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            Log.w(TAG, "Current location lookup for rain alert failed", error)
+            Log.w(TAG, "Current location lookup for rain alert failed (${error.javaClass.simpleName})")
             null
         } ?: return null
 
@@ -285,7 +285,7 @@ class RainAlertWorker(
                         }
 
                         override fun onError(errorMessage: String?) {
-                            Log.w(TAG, "Rain geocoder failed: ${errorMessage.orEmpty()}")
+                            Log.w(TAG, "Rain geocoder failed")
                             if (continuation.isActive) continuation.resume(null)
                         }
                     },
@@ -297,7 +297,7 @@ class RainAlertWorker(
                     @Suppress("DEPRECATION")
                     geocoder.getFromLocationName(query, 1)?.firstOrNull()
                 } catch (error: IOException) {
-                    Log.w(TAG, "Rain geocoder I/O failure", error)
+                    Log.w(TAG, "Rain geocoder I/O failure (${error.javaClass.simpleName})")
                     null
                 }
             }
@@ -522,15 +522,16 @@ internal fun hasPlacedWidgets(context: Context): Boolean {
 internal fun rainAlertPeriodicIntervalMinutes(): Long = 15L
 
 internal fun isTransientRainFailure(error: Throwable): Boolean {
-    return when (error) {
-        is YahooRainHttpException -> isRetryableHttpStatus(error.responseCode)
-        is YahooRainParseException -> false
-        is SocketTimeoutException,
-        is UnknownHostException,
-        -> true
-        is IOException -> true
-        else -> false
-    }
+    return isTransientNetworkFailure(error)
+}
+
+internal fun safeRainAlertErrorMessage(error: Throwable): String = when (error) {
+    is YahooRainHttpException -> "雨予報HTTP ${error.responseCode}"
+    is YahooRainParseException -> "雨予報データ形式エラー"
+    is java.net.SocketTimeoutException -> "雨予報通信タイムアウト"
+    is java.net.UnknownHostException -> "雨予報サーバーに接続できません"
+    is IOException -> "雨予報通信エラー"
+    else -> "雨予報取得失敗"
 }
 
 private const val RAIN_CURRENT_LOCATION_MAX_AGE_MILLIS = 15 * 60 * 1_000L

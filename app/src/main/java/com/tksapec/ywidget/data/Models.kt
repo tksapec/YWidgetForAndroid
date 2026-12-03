@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 data class NewsItem(
     val title: String,
     val url: String,
+    val sourceCategoryName: String? = null,
 )
 
 data class WidgetSettings(
@@ -18,8 +19,11 @@ data class WidgetSettings(
     val newsUpdatedAtMillis: Long = 0L,
     val newsRefreshing: Boolean = false,
     val refreshQueued: Boolean = false,
+    val refreshQueuedAtMillis: Long = 0L,
     val refreshStartedAtMillis: Long = 0L,
     val refreshGeneration: Long = 0L,
+    val pendingNewsRetryCategories: Set<NewsCategory> = emptySet(),
+    val pendingWeatherRetry: Boolean = false,
     val weatherEnabled: Boolean = false,
     val weatherLocationMode: WeatherLocationMode = WeatherLocationMode.Disabled,
     val locationLabel: String? = null,
@@ -124,6 +128,13 @@ internal fun classifyNewsRefresh(summary: NewsFetchSummary): NewsRefreshOutcome 
     }
 }
 
+internal fun transientNewsRetryCategories(
+    results: List<Pair<NewsCategory, Result<List<NewsItem>>>>,
+    isTransientFailure: (Throwable) -> Boolean,
+): Set<NewsCategory> = results.mapNotNull { (category, result) ->
+    result.exceptionOrNull()?.takeIf(isTransientFailure)?.let { category }
+}.toSet()
+
 fun summarizeNewsFetchResults(results: List<Result<List<NewsItem>>>): NewsFetchSummary {
     val news = results
         .flatMap { it.getOrDefault(emptyList()) }
@@ -150,7 +161,8 @@ internal fun WidgetSettings.isNewsRefreshDue(now: Long, scheduledTick: Boolean =
     val intervalMillis = updateIntervalMinutes.coerceAtLeast(1L).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
     val scheduledIntervalDue = scheduledTick && lastRefreshStartedAtMillis > 0L &&
         now >= lastRefreshStartedAtMillis && now - lastRefreshStartedAtMillis >= intervalMillis
-    return newsUpdatedAtMillis <= 0L ||
+    return pendingNewsRetryCategories.any { it in selectedCategories } ||
+        newsUpdatedAtMillis <= 0L ||
         newsUpdatedAtMillis > now ||
         scheduledIntervalDue ||
         now - newsUpdatedAtMillis >= intervalMillis
@@ -163,7 +175,7 @@ internal fun WidgetSettings.isWeatherRefreshDue(now: Long, scheduledTick: Boolea
         now >= lastRefreshStartedAtMillis && now - lastRefreshStartedAtMillis >= intervalMillis
     return weatherEnabled &&
         weatherLocationMode != WeatherLocationMode.Disabled &&
-        (
+        (pendingWeatherRetry ||
             weatherUpdatedAtMillis <= 0L ||
                 weatherUpdatedAtMillis > now ||
                 scheduledIntervalDue ||
@@ -171,7 +183,13 @@ internal fun WidgetSettings.isWeatherRefreshDue(now: Long, scheduledTick: Boolea
             )
 }
 
-internal data class RefreshRequestPlan(val news: Boolean, val weather: Boolean)
+internal data class RefreshRequestPlan(
+    val news: Boolean,
+    val weather: Boolean,
+    val newsCategories: Set<NewsCategory> = emptySet(),
+) {
+    val hasRequests: Boolean get() = news || weather
+}
 
 internal fun planRefreshRequests(
     settings: WidgetSettings,
@@ -179,9 +197,20 @@ internal fun planRefreshRequests(
     dueOnly: Boolean,
 ): RefreshRequestPlan {
     val weatherConfigured = settings.weatherEnabled && settings.weatherLocationMode != WeatherLocationMode.Disabled
+    val pendingCategories = settings.pendingNewsRetryCategories.intersect(settings.selectedCategories)
+    val newsCategories = when {
+        !dueOnly -> settings.selectedCategories
+        pendingCategories.isNotEmpty() -> pendingCategories
+        settings.isNewsRefreshDue(nowMillis) -> settings.selectedCategories
+        else -> emptySet()
+    }
+    val weather = weatherConfigured && (
+        !dueOnly || settings.pendingWeatherRetry || settings.isWeatherRefreshDue(nowMillis)
+    )
     return RefreshRequestPlan(
-        news = !dueOnly || settings.isNewsRefreshDue(nowMillis),
-        weather = weatherConfigured && (!dueOnly || settings.isWeatherRefreshDue(nowMillis)),
+        news = newsCategories.isNotEmpty(),
+        weather = weather,
+        newsCategories = newsCategories,
     )
 }
 
@@ -195,6 +224,13 @@ fun WidgetSettings.isWeatherRefreshingActive(now: Long): Boolean {
 
 fun WidgetSettings.isRefreshQueuedActive(@Suppress("UNUSED_PARAMETER") now: Long): Boolean {
     return refreshQueued
+}
+
+internal fun WidgetSettings.isOrphanedQueuedRefresh(hasActiveWork: Boolean, now: Long): Boolean {
+    if (!refreshQueued || hasActiveWork) return false
+    if (refreshQueuedAtMillis <= 0L) return true
+    if (now < refreshQueuedAtMillis) return false
+    return now - refreshQueuedAtMillis >= QUEUED_REFRESH_RECOVERY_GRACE_MILLIS
 }
 
 fun WidgetSettings.shouldCleanupStaleRefreshState(now: Long): Boolean {
@@ -250,7 +286,7 @@ internal fun WidgetSettings.refreshDiagnosticSummary(): String {
         "refreshGeneration=$refreshGeneration, " +
         "lastRefreshFinishedAt=$lastRefreshFinishedAtMillis, " +
         "lastRefreshResult=$lastRefreshResult, " +
-        "lastRefreshMessage=$lastRefreshMessage, " +
+        "lastRefreshMessage=${if (lastRefreshMessage.isNullOrBlank()) "none" else "present"}, " +
         "newsUpdatedAt=$newsUpdatedAtMillis, " +
         "weatherUpdatedAt=$weatherUpdatedAtMillis, " +
         "rainAlertEnabled=$rainAlertEnabled, " +
@@ -265,14 +301,15 @@ internal fun WidgetSettings.refreshDiagnosticSummary(): String {
         "weatherCode=$weatherCode, " +
         "temperature=$temperatureCelsius, " +
         "lastCurrentLocationAt=$lastCurrentLocationAtMillis, " +
-        "lastNewsError=$lastNewsError, " +
-        "lastWeatherError=$lastWeatherError, " +
-        "lastRainAlertError=$lastRainAlertError, " +
+        "lastNewsError=${lastNewsError?.let { "present" } ?: "none"}, " +
+        "lastWeatherError=${lastWeatherError?.let { "present" } ?: "none"}, " +
+        "lastRainAlertError=${lastRainAlertError?.let { "present" } ?: "none"}, " +
         "lastWidgetUpdatedAt=$lastWidgetUpdatedAtMillis, " +
-        "lastWidgetUpdateError=$lastWidgetUpdateError"
+        "lastWidgetUpdateError=${lastWidgetUpdateError?.let { "present" } ?: "none"}"
 }
 
 const val REFRESH_ACTIVE_TIMEOUT_MILLIS: Long = 2 * 60 * 1_000L
+const val QUEUED_REFRESH_RECOVERY_GRACE_MILLIS: Long = 60 * 1_000L
 const val PARTIAL_NEWS_ERROR_MESSAGE: String =
     "\u4E00\u90E8\u30AB\u30C6\u30B4\u30EA\u306E\u53D6\u5F97\u306B\u5931\u6557"
 const val CURRENT_LOCATION_UNAVAILABLE_MESSAGE: String =

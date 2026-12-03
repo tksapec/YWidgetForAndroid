@@ -6,6 +6,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.await
 import androidx.work.workDataOf
 import com.tksapec.ywidget.data.REFRESH_ACTIVE_TIMEOUT_MILLIS
 import com.tksapec.ywidget.data.REFRESH_GENERATION_INPUT_KEY
@@ -52,8 +53,8 @@ class RefreshStateCleanupWorker(
             )
         }
 
-        fun cancel(context: Context) {
-            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_REFRESH_STATE_CLEANUP_WORK)
+        suspend fun cancel(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_REFRESH_STATE_CLEANUP_WORK).await()
         }
     }
 }

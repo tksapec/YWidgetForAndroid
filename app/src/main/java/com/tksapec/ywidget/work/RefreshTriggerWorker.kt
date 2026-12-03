@@ -12,10 +12,11 @@ class RefreshTriggerWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
-        val settings = WidgetPreferences(applicationContext).currentSettings()
-        if (!settings.isRefreshDue(System.currentTimeMillis(), scheduledTick = true)) return Result.success()
-
         return try {
+            val preferences = WidgetPreferences(applicationContext)
+            RefreshWorker.reconcileQueuedState(applicationContext, preferences)
+            val settings = preferences.currentSettings()
+            if (!settings.isRefreshDue(System.currentTimeMillis(), scheduledTick = true)) return Result.success()
             RefreshWorker.enqueueImmediateIfDueFromSettings(applicationContext)
             Result.success()
         } catch (error: CancellationException) {

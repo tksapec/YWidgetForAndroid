@@ -1,6 +1,11 @@
 package com.tksapec.ywidget.data
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import java.nio.file.Files
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,7 +21,181 @@ import org.junit.Test
 
 class WidgetPreferencesTest {
     @Test
+    fun invalidNewsWriteCannotReplacePreviouslyValidCache() = withPreferences { preferences ->
+        assertTrue(
+            preferences.saveNews(
+                news = listOf(NewsItem("previous", "https://example.test/previous")),
+                updatedAtMillis = 1_000L,
+            ),
+        )
+
+        assertFalse(
+            preferences.saveNews(
+                news = listOf(NewsItem("unsafe", "file:///private/article")),
+                updatedAtMillis = 2_000L,
+            ),
+        )
+        val settings = preferences.currentSettings()
+        assertEquals(listOf(NewsItem("previous", "https://example.test/previous")), settings.news)
+        assertEquals(1_000L, settings.newsUpdatedAtMillis)
+    }
+
+    @Test
+    fun retryNewsWriteReplacesOnlySuccessfulCategoryAndKeepsItsOrder() = withPreferences { preferences ->
+        preferences.saveNews(
+            news = listOf(
+                NewsItem("top old", "https://example.test/top", NewsCategory.Top.name),
+                NewsItem("world old", "https://example.test/world", NewsCategory.World.name),
+            ),
+            updatedAtMillis = 1_000L,
+        )
+
+        assertTrue(
+            preferences.saveNews(
+                news = listOf(NewsItem("world new", "https://example.test/world-new", NewsCategory.World.name)),
+                updatedAtMillis = 2_000L,
+                replaceCategories = setOf(NewsCategory.World),
+            ),
+        )
+
+        assertEquals(
+            listOf(
+                NewsItem("top old", "https://example.test/top", NewsCategory.Top.name),
+                NewsItem("world new", "https://example.test/world-new", NewsCategory.World.name),
+            ),
+            preferences.currentSettings().news,
+        )
+    }
+
+    @Test
+    fun fixedLocationAndIntervalUpdatesAreIdempotentAndStayWithinUiChoices() = withPreferences { preferences ->
+        preferences.updateWeatherLocationMode(WeatherLocationMode.Fixed)
+        preferences.updateFixedLocationQuery("大阪市")
+        preferences.saveFixedLocation("大阪市", 34.7, 135.5, "大阪市")
+        val generation = preferences.currentSettings().refreshGeneration
+
+        preferences.updateFixedLocationQuery(" 大阪市 ")
+        preferences.updateInterval(11L)
+
+        val settings = preferences.currentSettings()
+        assertEquals(generation, settings.refreshGeneration)
+        assertEquals(34.7, settings.fixedLatitude!!, 0.0)
+        assertEquals(10L, settings.updateIntervalMinutes)
+    }
+
+    @Test
+    fun oversizedPersistedNewsAndLauncherJsonAreNotParsedOrMarkedFresh() = withDataStore { preferences, dataStore ->
+        dataStore.edit {
+            it[stringPreferencesKey("news_json")] = " ".repeat(MAX_PERSISTED_NEWS_JSON_BYTES + 1)
+            it[longPreferencesKey("news_updated_at_millis")] = 20_000L
+            it[stringPreferencesKey("launcher_app_slots_json")] = "[".repeat(MAX_PERSISTED_LAUNCHER_JSON_CHARS + 1)
+            it[stringPreferencesKey("launcher_apps_json")] = "[".repeat(MAX_PERSISTED_LAUNCHER_JSON_CHARS + 1)
+        }
+
+        val settings = preferences.currentSettings()
+        assertTrue(settings.news.isEmpty())
+        assertEquals(0L, settings.newsUpdatedAtMillis)
+        assertEquals(emptyLauncherAppSlots(), settings.launcherAppSlots)
+    }
+
+    @Test
+    fun oversizedLauncherSlotWriteIsRejectedAndPreservesExistingValue() = withPreferences { preferences ->
+        val original = listOf(
+            LauncherAppSlot(0, LauncherAppShortcut("Maps", "com.example.maps")),
+        )
+        assertTrue(preferences.updateLauncherAppSlots(original))
+
+        assertFalse(
+            preferences.updateLauncherAppSlots(
+                listOf(LauncherAppSlot(0, LauncherAppShortcut("x".repeat(257), "com.example.other"))),
+            ),
+        )
+
+        assertEquals(
+            listOf(
+                LauncherAppSlot(0, LauncherAppShortcut("Maps", "com.example.maps")),
+                LauncherAppSlot(1, null),
+                LauncherAppSlot(2, null),
+            ),
+            preferences.currentSettings().launcherAppSlots,
+        )
+    }
+
+    @Test
+    fun refreshRetryTargetsPersistAcrossWorkManagerAttemptsAndAreGenerationGuarded() = withPreferences { preferences ->
+        val generation = preferences.updateRefreshQueued(true)
+
+        assertTrue(
+            preferences.saveRefreshRetryTargets(
+                newsCategories = setOf(NewsCategory.World),
+                weather = true,
+                expectedGeneration = generation,
+            ),
+        )
+        assertFalse(
+            preferences.saveRefreshRetryTargets(
+                newsCategories = setOf(NewsCategory.Top),
+                weather = false,
+                expectedGeneration = generation + 1L,
+            ),
+        )
+        assertEquals(setOf(NewsCategory.World), preferences.currentSettings().pendingNewsRetryCategories)
+        assertTrue(preferences.currentSettings().pendingWeatherRetry)
+
+        assertTrue(preferences.saveRefreshRetryTargets(emptySet(), false, generation))
+        assertTrue(preferences.currentSettings().pendingNewsRetryCategories.isEmpty())
+        assertFalse(preferences.currentSettings().pendingWeatherRetry)
+    }
+
+    @Test
+    fun refreshStartFlagsOnlyTheRequestedServices() = withPreferences { preferences ->
+        val generation = preferences.updateRefreshQueued(true)
+
+        assertTrue(
+            preferences.markRefreshRunning(
+                expectedGeneration = generation,
+                startedAtMillis = 1_000L,
+                newsRequested = false,
+                weatherRequested = true,
+            ),
+        )
+
+        val settings = preferences.currentSettings()
+        assertFalse(settings.newsRefreshing)
+        assertTrue(settings.weatherRefreshing)
+    }
+
+    @Test
+    fun missingWorkRecoveryClearsOnlyQueuedFlagAndPreservesLastResult() = withPreferences { preferences ->
+        preferences.finishRefresh(RefreshResult.PartialSuccess, "一部成功", finishedAtMillis = 4_000L)
+        val generation = preferences.updateRefreshQueued(true)
+
+        assertTrue(preferences.clearRefreshQueuedIfGeneration(generation))
+        val settings = preferences.currentSettings()
+        assertFalse(settings.refreshQueued)
+        assertEquals(RefreshResult.PartialSuccess, settings.lastRefreshResult)
+        assertEquals(4_000L, settings.lastRefreshFinishedAtMillis)
+    }
+
+    @Test
+    fun enqueueMarkerPreservesPreviousCompletionUntilWorkActuallyStarts() = withPreferences { preferences ->
+        preferences.finishRefresh(
+            result = RefreshResult.Success,
+            message = "更新完了",
+            finishedAtMillis = 4_000L,
+        )
+
+        preferences.updateRefreshQueued(true)
+
+        val settings = preferences.currentSettings()
+        assertTrue(settings.refreshQueued)
+        assertEquals(RefreshResult.Success, settings.lastRefreshResult)
+        assertEquals(4_000L, settings.lastRefreshFinishedAtMillis)
+    }
+
+    @Test
     fun corruptPersistedCacheValuesAreSafelyOmittedWithoutClearingPreferences() = withPreferences { preferences ->
+        preferences.updateWeatherLocationMode(WeatherLocationMode.Fixed)
         preferences.saveNews(
             news = listOf(
                 NewsItem("valid", "https://example.com/valid"),
@@ -50,10 +229,12 @@ class WidgetPreferencesTest {
         assertEquals(2_000L, settings.newsUpdatedAtMillis)
         assertNull(settings.temperatureCelsius)
         assertEquals(1, settings.weatherCode)
+        assertEquals(0L, settings.weatherUpdatedAtMillis)
         assertNull(settings.lastCurrentLatitude)
         assertNull(settings.lastCurrentLongitude)
         assertNull(settings.rainAlertRainfallMmPerHour)
-        assertEquals(2_000L, settings.rainAlertUpdatedAtMillis)
+        assertEquals(RainAlertLevel.None, settings.rainAlertLevel)
+        assertEquals(0L, settings.rainAlertUpdatedAtMillis)
     }
 
     @Test
@@ -386,7 +567,7 @@ class WidgetPreferencesTest {
         val settings = preferences.currentSettings()
         assertEquals(RainAlertLevel.Watch, settings.rainAlertLevel)
         assertEquals(5_000L, settings.rainAlertUpdatedAtMillis)
-        assertEquals("network", settings.lastRainAlertError)
+        assertEquals("雨予報取得失敗", settings.lastRainAlertError)
     }
 
     @Test
@@ -410,17 +591,21 @@ class WidgetPreferencesTest {
         assertNull(settings.rainAlertRainfallMmPerHour)
         assertFalse(settings.rainAlertNearbyOnly)
         assertEquals(0L, settings.rainAlertUpdatedAtMillis)
-        assertEquals("location unavailable", settings.lastRainAlertError)
+        assertEquals("雨予報取得失敗", settings.lastRainAlertError)
     }
 
-    private fun withPreferences(block: suspend (WidgetPreferences) -> Unit) = runBlocking {
+    private fun withPreferences(block: suspend (WidgetPreferences) -> Unit) = withDataStore { preferences, _ ->
+        block(preferences)
+    }
+
+    private fun withDataStore(block: suspend (WidgetPreferences, DataStore<Preferences>) -> Unit) = runBlocking {
         val directory = Files.createTempDirectory("ywidget-preferences-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val dataStore = PreferenceDataStoreFactory.create(scope = scope) {
                 directory.resolve("widget.preferences_pb")
             }
-            block(WidgetPreferences(dataStore))
+            block(WidgetPreferences(dataStore), dataStore)
         } finally {
             scope.cancel()
             directory.deleteRecursively()

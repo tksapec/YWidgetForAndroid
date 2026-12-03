@@ -33,10 +33,8 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             category,
         )
         val newsJson = preferences[Keys.newsJson].orEmpty()
-        val news = runCatching {
-            if (newsJson.isBlank() || newsJson.length > MAX_PERSISTED_NEWS_JSON_CHARS) emptyList()
-            else json.decodeFromString<List<NewsItem>>(newsJson)
-        }.getOrDefault(emptyList())
+        val decodedNews = decodePersistedNewsCache(newsJson, json)
+        val retryTargets = decodeRefreshRetryTargets(preferences[Keys.refreshRetryTargets])
         val launcherAppSlots = decodeLauncherAppSlots(
             slotsJson = preferences[Keys.launcherAppSlotsJson],
             legacyAppsJson = preferences[Keys.launcherAppsJson],
@@ -47,13 +45,16 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             selectedCategories = selectedCategories,
             displayCount = (preferences[Keys.displayCount] ?: 4).coerceIn(3, 8),
             displayStyle = DisplayStyle.fromName(preferences[Keys.displayStyle] ?: DisplayStyle.Standard.name),
-            updateIntervalMinutes = preferences[Keys.updateIntervalMinutes] ?: 60L,
-            news = news,
-            newsUpdatedAtMillis = preferences[Keys.newsUpdatedAtMillis] ?: 0L,
+            updateIntervalMinutes = normalizeUpdateIntervalMinutes(preferences[Keys.updateIntervalMinutes] ?: 60L),
+            news = decodedNews.orEmpty(),
+            newsUpdatedAtMillis = if (decodedNews == null) 0L else preferences[Keys.newsUpdatedAtMillis] ?: 0L,
             newsRefreshing = preferences[Keys.newsRefreshing] ?: false,
             refreshQueued = preferences[Keys.refreshQueued] ?: false,
+            refreshQueuedAtMillis = preferences[Keys.refreshQueuedAtMillis] ?: 0L,
             refreshStartedAtMillis = preferences[Keys.refreshStartedAtMillis] ?: 0L,
             refreshGeneration = preferences[Keys.refreshGeneration] ?: 0L,
+            pendingNewsRetryCategories = retryTargets.newsCategories,
+            pendingWeatherRetry = retryTargets.weather,
             weatherEnabled = preferences[Keys.weatherEnabled] ?: false,
             weatherLocationMode = WeatherLocationMode.fromName(
                 preferences[Keys.weatherLocationMode] ?: WeatherLocationMode.Disabled.name,
@@ -74,15 +75,15 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             rainAlertRainfallMmPerHour = preferences[Keys.rainAlertRainfallMmPerHour],
             rainAlertNearbyOnly = preferences[Keys.rainAlertNearbyOnly] ?: false,
             rainAlertUpdatedAtMillis = preferences[Keys.rainAlertUpdatedAtMillis] ?: 0L,
-            lastRainAlertError = preferences[Keys.lastRainAlertError],
-            lastNewsError = preferences[Keys.lastNewsError],
-            lastWeatherError = preferences[Keys.lastWeatherError],
+            lastRainAlertError = safeStoredRainAlertError(preferences[Keys.lastRainAlertError]),
+            lastNewsError = safeStoredNewsError(preferences[Keys.lastNewsError]),
+            lastWeatherError = safeStoredWeatherError(preferences[Keys.lastWeatherError]),
             lastRefreshStartedAtMillis = preferences[Keys.lastRefreshStartedAtMillis] ?: 0L,
             lastRefreshFinishedAtMillis = preferences[Keys.lastRefreshFinishedAtMillis] ?: 0L,
             lastRefreshResult = RefreshResult.fromName(preferences[Keys.lastRefreshResult]),
             lastRefreshMessage = preferences[Keys.lastRefreshMessage],
             lastWidgetUpdatedAtMillis = preferences[Keys.lastWidgetUpdatedAtMillis] ?: 0L,
-            lastWidgetUpdateError = preferences[Keys.lastWidgetUpdateError],
+            lastWidgetUpdateError = safeStoredWidgetUpdateError(preferences[Keys.lastWidgetUpdateError]),
             lastCurrentLatitude = preferences[Keys.lastCurrentLatitude],
             lastCurrentLongitude = preferences[Keys.lastCurrentLongitude],
             lastCurrentLocationLabel = preferences[Keys.lastCurrentLocationLabel],
@@ -120,7 +121,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     }
 
     suspend fun updateInterval(minutes: Long) {
-        dataStore.edit { it[Keys.updateIntervalMinutes] = minutes }
+        dataStore.edit { it[Keys.updateIntervalMinutes] = normalizeUpdateIntervalMinutes(minutes) }
     }
 
     suspend fun updateWeatherEnabled(enabled: Boolean) {
@@ -162,6 +163,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         val normalized = query.trim()
         dataStore.edit {
             val changed = it[Keys.fixedLocationQuery].orEmpty() != normalized
+            if (!changed) return@edit
             it[Keys.fixedLocationQuery] = normalized
             it.remove(Keys.fixedLatitude)
             it.remove(Keys.fixedLongitude)
@@ -196,26 +198,45 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     suspend fun saveNews(
         news: List<NewsItem>,
         updatedAtMillis: Long,
+        replaceCategories: Set<NewsCategory>? = null,
         warningMessage: String? = null,
         expectedGeneration: Long? = null,
-    ) {
+    ): Boolean {
+        val cache = preparePersistedNewsCache(news, json) ?: return false
+        var saved = false
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
-            it[Keys.newsJson] = json.encodeToString(news)
+            val mergedNews = if (replaceCategories == null) {
+                cache.items
+            } else {
+                val previous = decodePersistedNewsCache(it[Keys.newsJson].orEmpty(), json).orEmpty()
+                val incomingUrls = cache.items.mapTo(mutableSetOf()) { item -> item.url }
+                val retained = previous.filter { item ->
+                    val categoryIsReplaced = item.sourceCategoryName?.let { name ->
+                        NewsCategory.entries.any { it in replaceCategories && it.name == name }
+                    } == true
+                    !categoryIsReplaced && item.url !in incomingUrls
+                }
+                retained + cache.items
+            }
+            val mergedCache = preparePersistedNewsCache(mergedNews, json) ?: return@edit
+            it[Keys.newsJson] = mergedCache.encodedJson
             it[Keys.newsUpdatedAtMillis] = updatedAtMillis
             it[Keys.newsRefreshing] = false
             if (warningMessage == null) {
                 it.remove(Keys.lastNewsError)
             } else {
-                it[Keys.lastNewsError] = warningMessage
+                it[Keys.lastNewsError] = safeStoredNewsError(warningMessage)!!
             }
+            saved = true
         }
+        return saved
     }
 
     suspend fun saveNewsError(message: String, expectedGeneration: Long? = null) {
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
-            it[Keys.lastNewsError] = message
+            it[Keys.lastNewsError] = safeStoredNewsError(message)!!
             it[Keys.newsRefreshing] = false
         }
     }
@@ -239,25 +260,54 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 it[Keys.newsRefreshing] = false
                 it[Keys.weatherRefreshing] = false
                 it[Keys.refreshStartedAtMillis] = 0L
-                it.remove(Keys.lastRefreshFinishedAtMillis)
-                it.remove(Keys.lastRefreshResult)
-                it[Keys.lastRefreshMessage] = "更新予約中"
+                it[Keys.refreshQueuedAtMillis] = System.currentTimeMillis()
+            } else {
+                it[Keys.refreshQueuedAtMillis] = 0L
             }
         }
         return generation
     }
 
+    suspend fun clearRefreshQueuedIfGeneration(expectedGeneration: Long): Boolean {
+        var cleared = false
+        dataStore.edit {
+            if (!generationMatches(it, expectedGeneration) || it[Keys.refreshQueued] != true) return@edit
+            it[Keys.refreshQueued] = false
+            it[Keys.refreshQueuedAtMillis] = 0L
+            cleared = true
+        }
+        return cleared
+    }
+
+    suspend fun saveRefreshRetryTargets(
+        newsCategories: Set<NewsCategory>,
+        weather: Boolean,
+        expectedGeneration: Long,
+    ): Boolean {
+        var saved = false
+        val encoded = encodeRefreshRetryTargets(RefreshRetryTargets(newsCategories, weather))
+        dataStore.edit {
+            if (!generationMatches(it, expectedGeneration)) return@edit
+            if (encoded == null) it.remove(Keys.refreshRetryTargets) else it[Keys.refreshRetryTargets] = encoded
+            saved = true
+        }
+        return saved
+    }
+
     suspend fun markRefreshRunning(
         expectedGeneration: Long,
         startedAtMillis: Long = System.currentTimeMillis(),
+        newsRequested: Boolean = true,
+        weatherRequested: Boolean = false,
     ): Boolean {
         var started = false
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
             started = true
             it[Keys.refreshQueued] = false
-            it[Keys.newsRefreshing] = true
-            it[Keys.weatherRefreshing] = false
+            it[Keys.refreshQueuedAtMillis] = 0L
+            it[Keys.newsRefreshing] = newsRequested
+            it[Keys.weatherRefreshing] = weatherRequested
             it[Keys.refreshStartedAtMillis] = startedAtMillis
             it[Keys.lastRefreshStartedAtMillis] = startedAtMillis
             it.remove(Keys.lastRefreshFinishedAtMillis)
@@ -271,8 +321,9 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         result: RefreshResult,
         message: String,
         finishedAtMillis: Long = System.currentTimeMillis(),
+        queuedForRetry: Boolean = false,
     ) {
-        dataStore.edit { finishRefreshEdit(it, result, message, finishedAtMillis) }
+        dataStore.edit { finishRefreshEdit(it, result, message, finishedAtMillis, queuedForRetry) }
     }
 
     suspend fun finishRefreshIfGeneration(
@@ -280,12 +331,13 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         result: RefreshResult,
         message: String,
         finishedAtMillis: Long = System.currentTimeMillis(),
+        queuedForRetry: Boolean = false,
     ): Boolean {
         var finished = false
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
             finished = true
-            finishRefreshEdit(it, result, message, finishedAtMillis)
+            finishRefreshEdit(it, result, message, finishedAtMillis, queuedForRetry)
         }
         return finished
     }
@@ -309,7 +361,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     }
 
     suspend fun saveWidgetUpdateError(message: String) {
-        dataStore.edit { it[Keys.lastWidgetUpdateError] = message }
+        dataStore.edit { it[Keys.lastWidgetUpdateError] = safeStoredWidgetUpdateError(message)!! }
     }
 
     suspend fun saveCurrentLocation(
@@ -382,7 +434,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     suspend fun saveWeatherError(message: String, expectedGeneration: Long? = null) {
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
-            it[Keys.lastWeatherError] = message
+            it[Keys.lastWeatherError] = safeStoredWeatherError(message)!!
             it[Keys.weatherRefreshing] = false
         }
     }
@@ -430,7 +482,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             if (guard != null && !rainGuardMatches(it, guard)) return@edit
             if (guard != null && !(it[Keys.rainAlertEnabled] ?: false)) return@edit
             saved = true
-            it[Keys.lastRainAlertError] = message
+            it[Keys.lastRainAlertError] = safeStoredRainAlertError(message)!!
         }
         return saved
     }
@@ -441,7 +493,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             if (message.isNullOrBlank()) {
                 it.remove(Keys.lastRainAlertError)
             } else {
-                it[Keys.lastRainAlertError] = message
+                it[Keys.lastRainAlertError] = safeStoredRainAlertError(message)!!
             }
         }
     }
@@ -458,7 +510,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             if (message.isNullOrBlank()) {
                 it.remove(Keys.lastRainAlertError)
             } else {
-                it[Keys.lastRainAlertError] = message
+                it[Keys.lastRainAlertError] = safeStoredRainAlertError(message)!!
             }
         }
         return cleared
@@ -473,11 +525,13 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         }
     }
 
-    suspend fun updateLauncherAppSlots(slots: List<LauncherAppSlot>) {
+    suspend fun updateLauncherAppSlots(slots: List<LauncherAppSlot>): Boolean {
+        val encoded = preparePersistedLauncherSlots(slots, json) ?: return false
         dataStore.edit {
-            it[Keys.launcherAppSlotsJson] = json.encodeToString(normalizeLauncherAppSlots(slots))
+            it[Keys.launcherAppSlotsJson] = encoded
             it.remove(Keys.launcherAppsJson)
         }
+        return true
     }
 
     private fun decodeCategories(value: String?, fallback: NewsCategory): Set<NewsCategory> {
@@ -498,7 +552,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         legacyAppsJson: String?,
     ): List<LauncherAppSlot> {
         val slots = runCatching {
-            if (slotsJson.isNullOrBlank()) {
+            if (slotsJson.isNullOrBlank() || slotsJson.length > MAX_PERSISTED_LAUNCHER_JSON_CHARS) {
                 emptyList()
             } else {
                 json.decodeFromString<List<LauncherAppSlot>>(slotsJson)
@@ -507,7 +561,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         if (slots.isNotEmpty()) return normalizeLauncherAppSlots(slots)
 
         val legacyApps = runCatching {
-            if (legacyAppsJson.isNullOrBlank()) {
+            if (legacyAppsJson.isNullOrBlank() || legacyAppsJson.length > MAX_PERSISTED_LAUNCHER_JSON_CHARS) {
                 emptyList()
             } else {
                 json.decodeFromString<List<LauncherAppShortcut>>(legacyAppsJson)
@@ -546,9 +600,11 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         val next = nextGeneration(preferences[Keys.refreshGeneration] ?: 0L)
         preferences[Keys.refreshGeneration] = next
         preferences[Keys.refreshQueued] = false
+        preferences[Keys.refreshQueuedAtMillis] = 0L
         preferences[Keys.newsRefreshing] = false
         preferences[Keys.weatherRefreshing] = false
         preferences[Keys.refreshStartedAtMillis] = 0L
+        preferences.remove(Keys.refreshRetryTargets)
     }
 
     private fun invalidateRainAlertGeneration(preferences: androidx.datastore.preferences.core.MutablePreferences) {
@@ -584,8 +640,10 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         result: RefreshResult,
         message: String,
         finishedAtMillis: Long,
+        queuedForRetry: Boolean,
     ) {
-        preferences[Keys.refreshQueued] = false
+        preferences[Keys.refreshQueued] = queuedForRetry
+        preferences[Keys.refreshQueuedAtMillis] = if (queuedForRetry) finishedAtMillis else 0L
         preferences[Keys.newsRefreshing] = false
         preferences[Keys.weatherRefreshing] = false
         preferences[Keys.refreshStartedAtMillis] = 0L
@@ -608,8 +666,10 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         val newsUpdatedAtMillis = longPreferencesKey("news_updated_at_millis")
         val newsRefreshing = booleanPreferencesKey("news_refreshing")
         val refreshQueued = booleanPreferencesKey("refresh_queued")
+        val refreshQueuedAtMillis = longPreferencesKey("refresh_queued_at_millis")
         val refreshStartedAtMillis = longPreferencesKey("refresh_started_at_millis")
         val refreshGeneration = longPreferencesKey("refresh_generation")
+        val refreshRetryTargets = stringPreferencesKey(REFRESH_RETRY_TARGETS_KEY)
         val weatherEnabled = booleanPreferencesKey("weather_enabled")
         val weatherLocationMode = stringPreferencesKey("weather_location_mode")
         val locationLabel = stringPreferencesKey("location_label")

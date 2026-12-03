@@ -5,6 +5,35 @@ import java.net.URI
 internal const val CURRENT_LOCATION_CACHE_MAX_AGE_MILLIS: Long = 30 * 60 * 1_000L
 internal const val REFRESH_GENERATION_INPUT_KEY: String = "refresh_generation"
 internal const val MAX_REFRESH_ATTEMPTS: Int = 3
+internal const val REFRESH_RETRY_TARGETS_KEY: String = "refresh_retry_targets"
+
+internal fun normalizeUpdateIntervalMinutes(value: Long): Long {
+    val bounded = value.coerceIn(10L, 60L)
+    return listOf(10L, 15L, 30L, 60L).minBy { kotlin.math.abs(it - bounded) }
+}
+
+internal data class RefreshRetryTargets(
+    val newsCategories: Set<NewsCategory> = emptySet(),
+    val weather: Boolean = false,
+)
+
+internal fun encodeRefreshRetryTargets(targets: RefreshRetryTargets): String? {
+    val categories = NewsCategory.entries.filter { it in targets.newsCategories }.joinToString(",") { it.name }
+    if (categories.isEmpty() && !targets.weather) return null
+    return "v1|$categories|${if (targets.weather) 1 else 0}"
+}
+
+internal fun decodeRefreshRetryTargets(value: String?): RefreshRetryTargets {
+    if (value.isNullOrBlank()) return RefreshRetryTargets()
+    val parts = value.split('|', limit = 3)
+    if (parts.size != 3 || parts[0] != "v1" || parts[2] !in setOf("0", "1")) {
+        return RefreshRetryTargets()
+    }
+    val categories = parts[1].split(',')
+        .mapNotNull { name -> NewsCategory.entries.firstOrNull { it.name == name } }
+        .toSet()
+    return RefreshRetryTargets(categories, parts[2] == "1")
+}
 
 internal fun refreshGenerationMatches(currentGeneration: Long, expectedGeneration: Long): Boolean {
     return currentGeneration == expectedGeneration

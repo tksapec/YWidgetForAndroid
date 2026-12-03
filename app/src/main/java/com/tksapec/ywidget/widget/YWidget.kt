@@ -93,8 +93,8 @@ suspend fun safeUpdateAll(context: Context): Boolean {
         updateAll = { YWidget().updateAll(context) },
         saveSuccess = { preferences.saveWidgetUpdateSuccess() },
         saveError = { preferences.saveWidgetUpdateError(it) },
-        logUpdateError = { Log.e("YWidget", "Failed to update Glance widgets", it) },
-        logPersistenceError = { Log.w("YWidget", "Failed to persist widget update diagnostics", it) },
+        logUpdateError = { Log.e("YWidget", "Failed to update Glance widgets (${it.javaClass.simpleName})") },
+        logPersistenceError = { Log.w("YWidget", "Failed to persist widget update diagnostics (${it.javaClass.simpleName})") },
     )
     logWidgetState(if (result) "after updateAll success" else "after updateAll failure", preferences)
     return result
@@ -112,7 +112,7 @@ private suspend fun logWidgetState(stage: String, preferences: WidgetPreferences
     } catch (error: CancellationException) {
         throw error
     } catch (error: Exception) {
-        Log.w("YWidget", "Failed to read widget state for $stage", error)
+        Log.w("YWidget", "Failed to read widget state for $stage (${error.javaClass.simpleName})")
     }
 }
 
@@ -134,7 +134,7 @@ internal suspend fun performWidgetUpdate(
     if (updateError != null) {
         logUpdateError(updateError)
         try {
-            saveError(updateError.message?.take(160) ?: updateError.javaClass.simpleName)
+            saveError(WIDGET_UPDATE_ERROR_MESSAGE)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -151,6 +151,8 @@ internal suspend fun performWidgetUpdate(
     }
     return true
 }
+
+internal const val WIDGET_UPDATE_ERROR_MESSAGE = "ウィジェット更新失敗"
 
 @Composable
 private fun YWidgetContent(settings: WidgetSettings) {
@@ -637,7 +639,6 @@ class YWidgetReceiver : GlanceAppWidgetReceiver() {
 
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
-        RefreshWorker.cancelAll(context.applicationContext)
         WidgetRefreshSetupWorker.enqueue(context, refreshImmediately = false)
     }
 

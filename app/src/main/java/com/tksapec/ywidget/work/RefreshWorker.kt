@@ -28,6 +28,7 @@ import com.google.android.gms.tasks.CancellationTokenSource
 import com.tksapec.ywidget.data.CURRENT_LOCATION_UNAVAILABLE_MESSAGE
 import com.tksapec.ywidget.data.LOCATION_PERMISSION_DENIED_MESSAGE
 import com.tksapec.ywidget.data.NewsItem
+import com.tksapec.ywidget.data.NewsCategory
 import com.tksapec.ywidget.data.PARTIAL_NEWS_ERROR_MESSAGE
 import com.tksapec.ywidget.data.REFRESH_GENERATION_INPUT_KEY
 import com.tksapec.ywidget.data.RefreshResult
@@ -39,24 +40,21 @@ import com.tksapec.ywidget.data.freshLocationTimestampOrNull
 import com.tksapec.ywidget.data.hasFreshCachedCurrentLocation
 import com.tksapec.ywidget.data.hasStaleRefreshState
 import com.tksapec.ywidget.data.isRefreshDue
-import com.tksapec.ywidget.data.isRetryableHttpStatus
+import com.tksapec.ywidget.data.isOrphanedQueuedRefresh
 import com.tksapec.ywidget.data.needsRefreshStateCleanupAfterFinish
 import com.tksapec.ywidget.data.planRefreshRequests
 import com.tksapec.ywidget.data.refreshDiagnosticSummary
 import com.tksapec.ywidget.data.resolveWorkerRefreshGeneration
 import com.tksapec.ywidget.data.shouldRetryTransientFailure
 import com.tksapec.ywidget.data.summarizeNewsFetchResults
+import com.tksapec.ywidget.data.transientNewsRetryCategories
 import com.tksapec.ywidget.data.userFacingWeatherErrorMessage
-import com.tksapec.ywidget.network.EmptyRssException
 import com.tksapec.ywidget.network.RssClient
-import com.tksapec.ywidget.network.RssHttpException
-import com.tksapec.ywidget.network.RssParseException
+import com.tksapec.ywidget.network.isTransientNetworkFailure
 import com.tksapec.ywidget.network.WeatherClient
 import com.tksapec.ywidget.widget.redrawAllWidgetsAfterRefreshFinished
 import com.tksapec.ywidget.widget.safeUpdateAll
 import java.io.IOException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -74,21 +72,38 @@ class RefreshWorker(
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
         val preferences = WidgetPreferences(applicationContext)
-        val currentGeneration = preferences.currentSettings().refreshGeneration
+        val initialSettings = preferences.currentSettings()
+        val currentGeneration = initialSettings.refreshGeneration
         val rawInputGeneration = inputData.getLong(REFRESH_GENERATION_INPUT_KEY, INVALID_GENERATION)
         val expectedGeneration = resolveWorkerRefreshGeneration(
             inputGeneration = rawInputGeneration.takeUnless { it == INVALID_GENERATION },
             currentGeneration = currentGeneration,
         ) ?: return Result.success()
+        val refreshDueOnly = inputData.getBoolean(REFRESH_DUE_ONLY_INPUT_KEY, false)
+        val requestPlan = planRefreshRequests(initialSettings, System.currentTimeMillis(), refreshDueOnly)
+        if (!requestPlan.hasRequests) return Result.success()
+
         var ownsRefreshState = false
-        var retryNeeded = false
+        var retryNewsCategories = emptySet<NewsCategory>()
+        var retryWeather = false
+        var retryQueued = false
+        var newsHandled = false
+        var weatherHandled = false
+        var successfulServiceCount = 0
+        var failedServiceCount = 0
         var result = Result.success()
-        var finalRefreshResult = RefreshResult.Success
-        var finalRefreshMessage = "更新完了"
+        var finalRefreshResult = RefreshResult.Failed
+        var finalRefreshMessage = "更新失敗"
 
         try {
             ownsRefreshState = prepareRefreshWork(
-                markRunning = { preferences.markRefreshRunning(expectedGeneration) },
+                markRunning = {
+                    preferences.markRefreshRunning(
+                        expectedGeneration = expectedGeneration,
+                        newsRequested = requestPlan.news,
+                        weatherRequested = requestPlan.weather,
+                    )
+                },
                 enqueueCleanup = {
                     RefreshStateCleanupWorker.enqueue(applicationContext, expectedGeneration)
                 },
@@ -101,38 +116,51 @@ class RefreshWorker(
 
             withContext(Dispatchers.IO) {
                 val settings = preferences.currentSettings()
-                val refreshDueOnly = inputData.getBoolean(REFRESH_DUE_ONLY_INPUT_KEY, false)
-                val nowMillis = System.currentTimeMillis()
-                val requestPlan = planRefreshRequests(settings, nowMillis, refreshDueOnly)
                 val rssClient = RssClient()
                 if (requestPlan.news) {
+                    val categories = NewsCategory.entries.filter { it in requestPlan.newsCategories }
                     val categoryResults: List<kotlin.Result<List<NewsItem>>> = fetchNewsBatchPreservingPartial(
-                        categories = settings.selectedCategories.toList(),
+                        categories = categories,
                         categoryTimeoutMillis = NEWS_CATEGORY_TIMEOUT_MILLIS,
                         totalTimeoutMillis = NEWS_TOTAL_TIMEOUT_MILLIS,
                     ) { category ->
-                        kotlinx.coroutines.runInterruptible(Dispatchers.IO) { rssClient.fetch(category) }
+                        kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
+                            rssClient.fetch(category).map { it.copy(sourceCategoryName = category.name) }
+                        }
                     }
+                    newsHandled = true
 
                     val newsSummary = summarizeNewsFetchResults(categoryResults)
                     val newsOutcome = classifyNewsRefresh(newsSummary)
+                    retryNewsCategories = transientNewsRetryCategories(categories.zip(categoryResults)) {
+                        isTransientFailure(it)
+                    }
 
                     if (newsSummary.hasNews) {
-                        preferences.saveNews(
+                        val refreshedCategories = categories.zip(categoryResults)
+                            .filter { (_, result) -> result.isSuccess }
+                            .map { (category, _) -> category }
+                            .toSet()
+                        val saved = preferences.saveNews(
                             news = newsSummary.news,
                             updatedAtMillis = System.currentTimeMillis(),
+                            replaceCategories = refreshedCategories,
                             warningMessage = PARTIAL_NEWS_ERROR_MESSAGE.takeIf {
                                 newsSummary.failedCategoryCount > 0
                             },
                             expectedGeneration = expectedGeneration,
                         )
-                        logRefreshState("after saveNews", preferences)
-                        safeUpdateAll(applicationContext)
-                        if (newsOutcome.result != RefreshResult.Success) {
-                            finalRefreshResult = newsOutcome.result
-                            finalRefreshMessage = newsOutcome.message
+                        if (saved) {
+                            logRefreshState("after saveNews", preferences)
+                            safeUpdateAll(applicationContext)
+                            successfulServiceCount++
+                            if (newsOutcome.result == RefreshResult.PartialSuccess) {
+                                failedServiceCount++
+                            }
+                        } else {
+                            preferences.saveNewsError("ニュースデータを保存できません", expectedGeneration)
+                            failedServiceCount++
                         }
-                        if (newsSummary.failures.any { isTransientFailure(it) }) retryNeeded = true
                     } else {
                         preferences.saveNewsError(
                             message = "\u30CB\u30E5\u30FC\u30B9\u53D6\u5F97\u5931\u6557",
@@ -140,10 +168,7 @@ class RefreshWorker(
                         )
                         logRefreshState("after saveNewsError", preferences)
                         safeUpdateAll(applicationContext)
-                        finalRefreshResult = newsOutcome.result
-                        finalRefreshMessage = newsOutcome.message
-                        retryNeeded = newsSummary.failures.isEmpty() ||
-                            newsSummary.failures.any { isTransientFailure(it) }
+                        failedServiceCount++
                     }
                 }
 
@@ -171,6 +196,8 @@ class RefreshWorker(
                             )
                             logRefreshState("after saveWeather", preferences)
                             safeUpdateAll(applicationContext)
+                            weatherHandled = true
+                            successfulServiceCount++
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: Exception) {
@@ -180,11 +207,9 @@ class RefreshWorker(
                             )
                             logRefreshState("after saveWeatherError", preferences)
                             safeUpdateAll(applicationContext)
-                            if (finalRefreshResult == RefreshResult.Success) {
-                                finalRefreshResult = RefreshResult.PartialSuccess
-                                finalRefreshMessage = "天気取得失敗"
-                            }
-                            if (isTransientFailure(error)) retryNeeded = true
+                            weatherHandled = true
+                            failedServiceCount++
+                            retryWeather = isTransientFailure(error)
                         }
                     } catch (error: CancellationException) {
                         throw error
@@ -195,15 +220,33 @@ class RefreshWorker(
                         )
                         logRefreshState("after saveWeatherTargetError", preferences)
                         safeUpdateAll(applicationContext)
-                        if (finalRefreshResult == RefreshResult.Success) {
-                            finalRefreshResult = RefreshResult.PartialSuccess
-                            finalRefreshMessage = "天気取得失敗"
-                        }
+                        weatherHandled = true
+                        failedServiceCount++
+                        retryWeather = isTransientFailure(error)
                     }
                 }
             }
+            finalRefreshResult = when {
+                failedServiceCount == 0 -> RefreshResult.Success
+                successfulServiceCount > 0 -> RefreshResult.PartialSuccess
+                else -> RefreshResult.Failed
+            }
+            finalRefreshMessage = when {
+                finalRefreshResult == RefreshResult.Success -> "更新完了"
+                requestPlan.weather && failedServiceCount > 0 && successfulServiceCount == 0 -> "天気取得失敗"
+                requestPlan.news && requestPlan.weather && successfulServiceCount == 0 -> "更新失敗"
+                requestPlan.news && failedServiceCount > 0 && successfulServiceCount == 0 -> "ニュース取得失敗"
+                else -> "一部更新に失敗"
+            }
+            val retryNeeded = retryNewsCategories.isNotEmpty() || retryWeather
+            retryQueued = shouldRetryTransientFailure(retryNeeded, runAttemptCount)
+            preferences.saveRefreshRetryTargets(
+                newsCategories = retryNewsCategories.takeIf { retryQueued }.orEmpty(),
+                weather = retryWeather && retryQueued,
+                expectedGeneration = expectedGeneration,
+            )
             result = when {
-                shouldRetryTransientFailure(retryNeeded, runAttemptCount) -> Result.retry()
+                retryQueued -> Result.retry()
                 finalRefreshResult == RefreshResult.Failed -> Result.failure()
                 else -> Result.success()
             }
@@ -212,14 +255,25 @@ class RefreshWorker(
             finalRefreshMessage = "更新が中断されました"
             throw error
         } catch (error: Exception) {
-            Log.e("RefreshWorker", "Refresh failed", error)
+            Log.e("RefreshWorker", "Refresh failed (${error.javaClass.simpleName})")
             finalRefreshResult = RefreshResult.Failed
             finalRefreshMessage = "更新失敗"
-            result = if (shouldRetryTransientFailure(isTransientFailure(error), runAttemptCount)) {
-                Result.retry()
-            } else {
-                Result.failure()
+            if (isTransientFailure(error)) {
+                if (!newsHandled && requestPlan.news) retryNewsCategories = requestPlan.newsCategories
+                if (!weatherHandled && requestPlan.weather) retryWeather = true
             }
+            retryQueued = shouldRetryTransientFailure(
+                retryNewsCategories.isNotEmpty() || retryWeather,
+                runAttemptCount,
+            )
+            withContext(NonCancellable) {
+                preferences.saveRefreshRetryTargets(
+                    newsCategories = retryNewsCategories.takeIf { retryQueued }.orEmpty(),
+                    weather = retryWeather && retryQueued,
+                    expectedGeneration = expectedGeneration,
+                )
+            }
+            result = if (retryQueued) Result.retry() else Result.failure()
         } finally {
             if (ownsRefreshState) {
                 withContext(NonCancellable) {
@@ -229,6 +283,7 @@ class RefreshWorker(
                                 expectedGeneration = expectedGeneration,
                                 result = finalRefreshResult,
                                 message = finalRefreshMessage,
+                                queuedForRetry = retryQueued,
                             )
                         },
                         readSettings = { preferences.currentSettings() },
@@ -237,6 +292,7 @@ class RefreshWorker(
                                 expectedGeneration = expectedGeneration,
                                 result = finalRefreshResult,
                                 message = finalRefreshMessage,
+                                queuedForRetry = retryQueued,
                             )
                         },
                         redrawWidgets = {
@@ -245,7 +301,7 @@ class RefreshWorker(
                         logState = { stage, state ->
                             Log.d("RefreshWorker", "$stage: ${state.refreshDiagnosticSummary()}")
                         },
-                        logFailure = { message, error -> Log.w("RefreshWorker", message, error) },
+                        logFailure = { message, _ -> Log.w("RefreshWorker", message) },
                         logWarning = { message -> Log.w("RefreshWorker", message) },
                     )
                 }
@@ -272,7 +328,7 @@ class RefreshWorker(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            Log.w("RefreshWorker", "Failed to read refresh state for $stage", error)
+            Log.w("RefreshWorker", "Failed to read refresh state for $stage (${error.javaClass.simpleName})")
         }
     }
 
@@ -333,7 +389,7 @@ class RefreshWorker(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            Log.w("RefreshWorker", "Current location lookup failed", error)
+            Log.w("RefreshWorker", "Current location lookup failed (${error.javaClass.simpleName})")
             null
         }
 
@@ -410,7 +466,7 @@ class RefreshWorker(
                         }
 
                         override fun onError(errorMessage: String?) {
-                            Log.w("RefreshWorker", "Geocoder failed: ${errorMessage.orEmpty()}")
+                            Log.w("RefreshWorker", "Geocoder failed")
                             if (continuation.isActive) continuation.resume(null)
                         }
                     },
@@ -421,7 +477,7 @@ class RefreshWorker(
                 @Suppress("DEPRECATION")
                 geocoder.getFromLocationName(query, 1)?.firstOrNull()
             } catch (error: IOException) {
-                Log.w("RefreshWorker", "Geocoder I/O failure", error)
+                Log.w("RefreshWorker", "Geocoder I/O failure (${error.javaClass.simpleName})")
                 null
             }
         }
@@ -485,11 +541,7 @@ class RefreshWorker(
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    preferences.finishRefreshIfGeneration(
-                        expectedGeneration = refreshGeneration,
-                        result = RefreshResult.Failed,
-                        message = "更新予約失敗",
-                    )
+                    preferences.clearRefreshQueuedIfGeneration(refreshGeneration)
                     throw error
                 }
             }
@@ -528,6 +580,7 @@ class RefreshWorker(
         suspend fun enqueueImmediateIfDueFromSettings(context: Context) {
             enqueueCoordinator.runSerialized {
                 val preferences = WidgetPreferences(context)
+                reconcileQueuedState(context, preferences)
                 val settings = preferences.currentSettings()
                 val now = System.currentTimeMillis()
                 if (settings.isRefreshDue(now)) {
@@ -540,11 +593,7 @@ class RefreshWorker(
                     enqueueRefreshWithRecovery(
                         replaceExistingWork = policy == ExistingWorkPolicy.REPLACE,
                         restoreQueuedState = {
-                            preferences.finishRefreshIfGeneration(
-                                expectedGeneration = refreshGeneration,
-                                result = RefreshResult.Failed,
-                                message = "更新予約失敗",
-                            )
+                            preferences.clearRefreshQueuedIfGeneration(refreshGeneration)
                         },
                     ) {
                         enqueueImmediate(context, policy, refreshGeneration, dueOnly = true)
@@ -582,11 +631,26 @@ class RefreshWorker(
             )
         }
 
-        fun cancelAll(context: Context) {
+        suspend fun cancelAll(context: Context) {
             val workManager = WorkManager.getInstance(context)
-            workManager.cancelUniqueWork(UNIQUE_REFRESH_WORK)
-            workManager.cancelUniqueWork(UNIQUE_PERIODIC_WORK)
+            workManager.cancelUniqueWork(UNIQUE_REFRESH_WORK).await()
+            workManager.cancelUniqueWork(UNIQUE_PERIODIC_WORK).await()
             RefreshStateCleanupWorker.cancel(context)
+        }
+
+        suspend fun reconcileQueuedState(context: Context, preferences: WidgetPreferences): Boolean {
+            val settings = preferences.currentSettings()
+            if (!settings.refreshQueued) return false
+            val active = withContext(Dispatchers.IO) {
+                WorkManager.getInstance(context)
+                    .getWorkInfosForUniqueWork(UNIQUE_REFRESH_WORK)
+                    .get()
+                    .any { it.state == androidx.work.WorkInfo.State.ENQUEUED ||
+                        it.state == androidx.work.WorkInfo.State.BLOCKED ||
+                        it.state == androidx.work.WorkInfo.State.RUNNING }
+            }
+            if (!settings.isOrphanedQueuedRefresh(active, System.currentTimeMillis())) return false
+            return preferences.clearRefreshQueuedIfGeneration(settings.refreshGeneration)
         }
 
         internal fun networkConstraints(): Constraints = Constraints.Builder()
@@ -676,26 +740,7 @@ internal suspend fun finishRefreshAndRedraw(
 }
 
 internal fun isTransientFailure(error: Throwable): Boolean {
-    return when (error) {
-        is RssHttpException -> isRetryableHttpStatus(error.responseCode)
-        is RssParseException,
-        is EmptyRssException,
-        -> false
-        is SocketTimeoutException,
-        is UnknownHostException,
-        -> true
-        else -> {
-            val status = Regex("""HTTP\s+(\d{3})""").find(error.message.orEmpty())
-                ?.groupValues
-                ?.getOrNull(1)
-                ?.toIntOrNull()
-            when {
-                status != null -> isRetryableHttpStatus(status)
-                error is IOException -> true
-                else -> false
-            }
-        }
-    }
+    return isTransientNetworkFailure(error)
 }
 
 internal data class WeatherTarget(

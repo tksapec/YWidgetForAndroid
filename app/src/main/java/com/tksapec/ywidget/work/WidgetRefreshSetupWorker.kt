@@ -35,6 +35,8 @@ class WidgetRefreshSetupWorker(
             // Broadcast inputs may have waited in the setup queue while a widget was re-added.
             // Current placement is authoritative; a stale disabled event must not clear its work.
 
+            val preferences = WidgetPreferences(context)
+            RefreshWorker.reconcileQueuedState(context, preferences)
             RefreshWorker.schedulePeriodicFromSettings(context)
             if (inputData.getBoolean(INPUT_REFRESH_IMMEDIATELY, false)) {
                 RefreshWorker.enqueueImmediateByUser(context)
@@ -48,7 +50,7 @@ class WidgetRefreshSetupWorker(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            Log.w(TAG, "Failed to configure widget refresh", error)
+            Log.w(TAG, "Failed to configure widget refresh (${error.javaClass.simpleName})")
             safeUpdateAll(context)
             Result.retry()
         }

@@ -103,12 +103,110 @@ class RefreshPolicyTest {
         assertTrue(newsFreshWeatherStale.isWeatherRefreshDue(now))
 
         val newsOnlyPlan = planRefreshRequests(weatherFreshNewsStale, now, dueOnly = true)
-        assertEquals(RefreshRequestPlan(news = true, weather = false), newsOnlyPlan)
+        assertEquals(
+            RefreshRequestPlan(news = true, weather = false, newsCategories = weatherFreshNewsStale.selectedCategories),
+            newsOnlyPlan,
+        )
         val weatherOnlyPlan = planRefreshRequests(newsFreshWeatherStale, now, dueOnly = true)
         assertEquals(RefreshRequestPlan(news = false, weather = true), weatherOnlyPlan)
         assertEquals(
-            RefreshRequestPlan(news = true, weather = true),
+            RefreshRequestPlan(news = true, weather = true, newsCategories = newsFreshWeatherStale.selectedCategories),
             planRefreshRequests(newsFreshWeatherStale, now, dueOnly = false),
+        )
+    }
+
+    @Test
+    fun dueOnlyRetryTargetsOnlyTransientlyFailedNewsCategories() {
+        val now = 10 * 60 * 60_000L
+        val settings = WidgetSettings(
+            selectedCategories = setOf(NewsCategory.Top, NewsCategory.World),
+            newsUpdatedAtMillis = now,
+            pendingNewsRetryCategories = setOf(NewsCategory.World),
+        )
+
+        assertEquals(
+            RefreshRequestPlan(news = true, weather = false, newsCategories = setOf(NewsCategory.World)),
+            planRefreshRequests(settings, now, dueOnly = true),
+        )
+    }
+
+    @Test
+    fun dueOnlyRetryTargetsOnlyWeatherWhenWeatherFailed() {
+        val now = 10 * 60 * 60_000L
+        val settings = WidgetSettings(
+            newsUpdatedAtMillis = now,
+            weatherEnabled = true,
+            weatherLocationMode = WeatherLocationMode.Fixed,
+            weatherUpdatedAtMillis = now,
+            pendingWeatherRetry = true,
+        )
+
+        assertEquals(
+            RefreshRequestPlan(news = false, weather = true),
+            planRefreshRequests(settings, now, dueOnly = true),
+        )
+    }
+
+    @Test
+    fun dueOnlyNoOpHasNoTargetsAndLegacyInputStillRequestsAllConfiguredServices() {
+        val now = 10 * 60 * 60_000L
+        val fresh = WidgetSettings(
+            newsUpdatedAtMillis = now,
+            weatherEnabled = true,
+            weatherLocationMode = WeatherLocationMode.Fixed,
+            weatherUpdatedAtMillis = now,
+        )
+
+        assertEquals(RefreshRequestPlan(news = false, weather = false), planRefreshRequests(fresh, now, dueOnly = true))
+        assertEquals(
+            RefreshRequestPlan(news = true, weather = true, newsCategories = fresh.selectedCategories),
+            planRefreshRequests(fresh, now, dueOnly = false),
+        )
+    }
+
+    @Test
+    fun retryTargetsRoundTripAndUnknownCategoriesAreIgnored() {
+        val expected = RefreshRetryTargets(setOf(NewsCategory.Top, NewsCategory.World), weather = true)
+
+        assertEquals(expected, decodeRefreshRetryTargets(encodeRefreshRetryTargets(expected)))
+        assertEquals(
+            RefreshRetryTargets(setOf(NewsCategory.World), weather = false),
+            decodeRefreshRetryTargets("v1|World,FutureCategory|0"),
+        )
+        assertEquals(RefreshRetryTargets(), decodeRefreshRetryTargets("not-a-valid-retry-state"))
+    }
+
+    @Test
+    fun retryCategoriesContainOnlyTransientlyFailedServices() {
+        val results = listOf(
+            NewsCategory.Top to Result.success(listOf(NewsItem("ok", "https://example.test/top"))),
+            NewsCategory.World to Result.failure<List<NewsItem>>(java.net.SocketTimeoutException()),
+            NewsCategory.Sports to Result.failure<List<NewsItem>>(IllegalArgumentException("bad feed")),
+        )
+
+        assertEquals(
+            setOf(NewsCategory.World),
+            transientNewsRetryCategories(results) { it is java.io.IOException },
+        )
+    }
+
+    @Test
+    fun queueRecoveryWaitsForEnqueueWindowAndKeepsRealOfflineWork() {
+        val queuedAt = 5_000L
+        val settings = WidgetSettings(refreshQueued = true, refreshQueuedAtMillis = queuedAt)
+
+        assertFalse(settings.isOrphanedQueuedRefresh(hasActiveWork = false, now = queuedAt + 1L))
+        assertTrue(
+            settings.isOrphanedQueuedRefresh(
+                hasActiveWork = false,
+                now = queuedAt + QUEUED_REFRESH_RECOVERY_GRACE_MILLIS,
+            ),
+        )
+        assertFalse(
+            settings.isOrphanedQueuedRefresh(
+                hasActiveWork = true,
+                now = queuedAt + QUEUED_REFRESH_RECOVERY_GRACE_MILLIS * 10L,
+            ),
         )
     }
 
