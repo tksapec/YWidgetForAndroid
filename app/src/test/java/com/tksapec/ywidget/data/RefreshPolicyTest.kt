@@ -165,12 +165,46 @@ class RefreshPolicyTest {
     }
 
     @Test
+    fun retriesOnlyUsePersistedFailureTargetsEvenForManualInput() {
+        val now = 10 * 60 * 60_000L
+        val settings = WidgetSettings(
+            selectedCategories = setOf(NewsCategory.Top, NewsCategory.World),
+            newsUpdatedAtMillis = now,
+            weatherEnabled = true,
+            weatherLocationMode = WeatherLocationMode.Fixed,
+            weatherUpdatedAtMillis = now,
+            pendingNewsRetryCategories = setOf(NewsCategory.World),
+        )
+
+        assertEquals(
+            RefreshRequestPlan(news = true, weather = false, newsCategories = setOf(NewsCategory.World)),
+            planRefreshRequests(settings, now, dueOnly = false, retryAttempt = true),
+        )
+        assertEquals(
+            RefreshRequestPlan(news = false, weather = false),
+            planRefreshRequests(settings.copy(pendingNewsRetryCategories = emptySet()), now, dueOnly = false, retryAttempt = true),
+        )
+        assertEquals(
+            RefreshRequestPlan(news = true, weather = true, newsCategories = settings.selectedCategories),
+            planRefreshRequests(settings, now, dueOnly = false, retryAttempt = false),
+        )
+    }
+
+    @Test
     fun retryTargetsRoundTripAndUnknownCategoriesAreIgnored() {
-        val expected = RefreshRetryTargets(setOf(NewsCategory.Top, NewsCategory.World), weather = true)
+        val expected = RefreshRetryTargets(
+            setOf(NewsCategory.Top, NewsCategory.World),
+            weather = true,
+            unresolvedNewsCategories = setOf(NewsCategory.Sports),
+        )
 
         assertEquals(expected, decodeRefreshRetryTargets(encodeRefreshRetryTargets(expected)))
         assertEquals(
-            RefreshRetryTargets(setOf(NewsCategory.World), weather = false),
+            RefreshRetryTargets(
+                newsCategories = setOf(NewsCategory.World),
+                weather = false,
+                unresolvedNewsCategories = setOf(NewsCategory.World),
+            ),
             decodeRefreshRetryTargets("v1|World,FutureCategory|0"),
         )
         assertEquals(RefreshRetryTargets(), decodeRefreshRetryTargets("not-a-valid-retry-state"))
@@ -191,6 +225,47 @@ class RefreshPolicyTest {
     }
 
     @Test
+    fun refreshResultMessagesCoverEachRequestedServiceCombination() {
+        assertEquals("更新完了", refreshResultMessage(true, true, 2, 0))
+        assertEquals("ニュース・天気取得失敗", refreshResultMessage(true, true, 0, 2))
+        assertEquals("ニュース取得失敗", refreshResultMessage(true, false, 0, 1))
+        assertEquals("天気取得失敗", refreshResultMessage(false, true, 0, 1))
+        assertEquals("一部更新に失敗", refreshResultMessage(true, true, 1, 1))
+        assertEquals("一部更新に失敗", refreshResultMessage(true, false, 1, 1))
+    }
+
+    @Test
+    fun successfulRetryClearsOnlyTheCategoriesItResolved() {
+        assertEquals(
+            setOf(NewsCategory.Sports),
+            unresolvedNewsCategoriesAfterAttempt(
+                previousFailures = setOf(NewsCategory.World, NewsCategory.Sports),
+                requestedCategories = setOf(NewsCategory.World),
+                succeededCategories = setOf(NewsCategory.World),
+                failedCategories = emptySet(),
+                retryAttempt = true,
+            ),
+        )
+        assertEquals(
+            emptySet<NewsCategory>(),
+            unresolvedNewsCategoriesAfterAttempt(
+                previousFailures = setOf(NewsCategory.World),
+                requestedCategories = setOf(NewsCategory.World),
+                succeededCategories = setOf(NewsCategory.World),
+                failedCategories = emptySet(),
+                retryAttempt = true,
+            ),
+        )
+    }
+
+    @Test
+    fun categorySelectorCanAlwaysKeepOneCategorySelected() {
+        assertFalse(canToggleCategory(setOf(NewsCategory.Top), NewsCategory.Top))
+        assertTrue(canToggleCategory(setOf(NewsCategory.Top), NewsCategory.World))
+        assertTrue(canToggleCategory(setOf(NewsCategory.Top, NewsCategory.World), NewsCategory.Top))
+    }
+
+    @Test
     fun queueRecoveryWaitsForEnqueueWindowAndKeepsRealOfflineWork() {
         val queuedAt = 5_000L
         val settings = WidgetSettings(refreshQueued = true, refreshQueuedAtMillis = queuedAt)
@@ -208,6 +283,8 @@ class RefreshPolicyTest {
                 now = queuedAt + QUEUED_REFRESH_RECOVERY_GRACE_MILLIS * 10L,
             ),
         )
+        assertTrue(settings.isOrphanedQueuedRefresh(hasActiveWork = false, now = queuedAt - QUEUED_REFRESH_RECOVERY_GRACE_MILLIS))
+        assertFalse(settings.copy(pendingWeatherRetry = true).isOrphanedQueuedRefresh(hasActiveWork = true, now = queuedAt + QUEUED_REFRESH_RECOVERY_GRACE_MILLIS * 10L))
     }
 
     @Test

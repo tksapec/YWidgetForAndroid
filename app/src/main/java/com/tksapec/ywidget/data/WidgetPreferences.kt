@@ -54,6 +54,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             refreshStartedAtMillis = preferences[Keys.refreshStartedAtMillis] ?: 0L,
             refreshGeneration = preferences[Keys.refreshGeneration] ?: 0L,
             pendingNewsRetryCategories = retryTargets.newsCategories,
+            pendingNewsFailureCategories = retryTargets.unresolvedNewsCategories,
             pendingWeatherRetry = retryTargets.weather,
             weatherEnabled = preferences[Keys.weatherEnabled] ?: false,
             weatherLocationMode = WeatherLocationMode.fromName(
@@ -199,6 +200,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         news: List<NewsItem>,
         updatedAtMillis: Long,
         replaceCategories: Set<NewsCategory>? = null,
+        requestedCategories: Set<NewsCategory>? = null,
         warningMessage: String? = null,
         expectedGeneration: Long? = null,
     ): Boolean {
@@ -211,15 +213,22 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             } else {
                 val previous = decodePersistedNewsCache(it[Keys.newsJson].orEmpty(), json).orEmpty()
                 val incomingUrls = cache.items.mapTo(mutableSetOf()) { item -> item.url }
-                val retained = previous.filter { item ->
+                val allRequestedSucceeded = requestedCategories?.isNotEmpty() == true &&
+                    requestedCategories.all { it in replaceCategories }
+                val retained = if (allRequestedSucceeded) emptyList() else previous.filter { item ->
                     val categoryIsReplaced = item.sourceCategoryName?.let { name ->
                         NewsCategory.entries.any { it in replaceCategories && it.name == name }
                     } == true
                     !categoryIsReplaced && item.url !in incomingUrls
                 }
-                retained + cache.items
+                val bounded = preparePersistedNewsCache((cache.items + retained).distinctBy { it.url }, json)
+                    ?: return@edit
+                val categoryOrder = NewsCategory.entries.withIndex().associate { it.value.name to it.index }
+                bounded.items.sortedBy { item ->
+                    item.sourceCategoryName?.let { categoryOrder[it] } ?: Int.MAX_VALUE
+                }
             }
-            val mergedCache = preparePersistedNewsCache(mergedNews, json) ?: return@edit
+            val mergedCache = preparePersistedNewsCache(mergedNews.distinctBy { it.url }, json) ?: return@edit
             it[Keys.newsJson] = mergedCache.encodedJson
             it[Keys.newsUpdatedAtMillis] = updatedAtMillis
             it[Keys.newsRefreshing] = false
@@ -283,9 +292,16 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         newsCategories: Set<NewsCategory>,
         weather: Boolean,
         expectedGeneration: Long,
+        unresolvedNewsCategories: Set<NewsCategory> = emptySet(),
     ): Boolean {
         var saved = false
-        val encoded = encodeRefreshRetryTargets(RefreshRetryTargets(newsCategories, weather))
+        val encoded = encodeRefreshRetryTargets(
+            RefreshRetryTargets(
+                newsCategories = newsCategories,
+                weather = weather,
+                unresolvedNewsCategories = unresolvedNewsCategories,
+            ),
+        )
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
             if (encoded == null) it.remove(Keys.refreshRetryTargets) else it[Keys.refreshRetryTargets] = encoded

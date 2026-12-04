@@ -68,6 +68,101 @@ class WidgetPreferencesTest {
     }
 
     @Test
+    fun byteLimitKeepsNewSuccessfulArticleAndDropsOldTail() = withPreferences { preferences ->
+        val oldTop = (1..MAX_PERSISTED_NEWS_ITEMS).map { index ->
+            NewsItem("雨".repeat(8_700), "https://example.test/top-$index", NewsCategory.Top.name)
+        }
+        assertTrue(preferences.saveNews(oldTop, updatedAtMillis = 1_000L))
+        assertEquals(MAX_PERSISTED_NEWS_ITEMS, preferences.currentSettings().news.size)
+
+        val latest = NewsItem("新".repeat(16_000), "https://example.test/world-new", NewsCategory.World.name)
+        assertTrue(
+            preferences.saveNews(
+                news = listOf(latest),
+                updatedAtMillis = 2_000L,
+                replaceCategories = setOf(NewsCategory.World),
+                requestedCategories = setOf(NewsCategory.Top, NewsCategory.World),
+                warningMessage = PARTIAL_NEWS_ERROR_MESSAGE,
+            ),
+        )
+
+        val saved = preferences.currentSettings().news
+        assertTrue(saved.any { it.url == latest.url })
+        assertTrue(saved.size <= MAX_PERSISTED_NEWS_ITEMS)
+        val prepared = preparePersistedNewsCache(saved, kotlinx.serialization.json.Json { encodeDefaults = true })!!
+        assertEquals(saved, prepared.items)
+        assertTrue(prepared.encodedJson.toByteArray(Charsets.UTF_8).size <= MAX_PERSISTED_NEWS_JSON_BYTES)
+    }
+
+    @Test
+    fun successfulRefreshReplacesLegacyCategorylessCache() = withPreferences { preferences ->
+        val oldNews = (1..MAX_PERSISTED_NEWS_ITEMS).map { index ->
+            NewsItem("legacy $index", "https://example.test/legacy-$index")
+        }
+        assertTrue(preferences.saveNews(oldNews, updatedAtMillis = 1_000L))
+
+        assertTrue(
+            preferences.saveNews(
+                news = listOf(NewsItem("new headline", "https://example.test/new", NewsCategory.Top.name)),
+                updatedAtMillis = 2_000L,
+                replaceCategories = setOf(NewsCategory.Top),
+                requestedCategories = setOf(NewsCategory.Top),
+            ),
+        )
+
+        val settings = preferences.currentSettings()
+        assertEquals(listOf(NewsItem("new headline", "https://example.test/new", NewsCategory.Top.name)), settings.news)
+        assertEquals(2_000L, settings.newsUpdatedAtMillis)
+    }
+
+    @Test
+    fun partialRefreshKeepsNewArticlesAheadOfLegacyCacheUnderItemLimit() = withPreferences { preferences ->
+        val oldNews = (1..MAX_PERSISTED_NEWS_ITEMS).map { index ->
+            NewsItem("legacy $index", "https://example.test/legacy-$index")
+        }
+        assertTrue(preferences.saveNews(oldNews, updatedAtMillis = 1_000L))
+
+        assertTrue(
+            preferences.saveNews(
+                news = listOf(NewsItem("new headline", "https://example.test/new", NewsCategory.Top.name)),
+                updatedAtMillis = 2_000L,
+                replaceCategories = setOf(NewsCategory.Top),
+                requestedCategories = setOf(NewsCategory.Top, NewsCategory.World),
+                warningMessage = PARTIAL_NEWS_ERROR_MESSAGE,
+            ),
+        )
+
+        val settings = preferences.currentSettings()
+        assertEquals("new headline", settings.news.first().title)
+        assertTrue(settings.news.any { it.title == "new headline" })
+        assertTrue(settings.news.size <= MAX_PERSISTED_NEWS_ITEMS)
+    }
+
+    @Test
+    fun successfulRetryRemainsAfterCategoryOrderingAndCacheLimit() = withPreferences { preferences ->
+        val oldTop = (1..MAX_PERSISTED_NEWS_ITEMS).map { index ->
+            NewsItem("top $index", "https://example.test/top-$index", NewsCategory.Top.name)
+        }
+        assertTrue(preferences.saveNews(oldTop, updatedAtMillis = 1_000L))
+
+        assertTrue(
+            preferences.saveNews(
+                news = listOf(NewsItem("world new", "https://example.test/world-new", NewsCategory.World.name)),
+                updatedAtMillis = 2_000L,
+                replaceCategories = setOf(NewsCategory.World),
+                requestedCategories = setOf(NewsCategory.Top, NewsCategory.World),
+                warningMessage = PARTIAL_NEWS_ERROR_MESSAGE,
+            ),
+        )
+
+        val cache = preferences.currentSettings().news
+        assertEquals("top 1", cache.first().title)
+        assertEquals(MAX_PERSISTED_NEWS_ITEMS, cache.size)
+        assertTrue(cache.any { it.title == "world new" })
+        assertEquals(cache.size, cache.map { it.url }.toSet().size)
+    }
+
+    @Test
     fun fixedLocationAndIntervalUpdatesAreIdempotentAndStayWithinUiChoices() = withPreferences { preferences ->
         preferences.updateWeatherLocationMode(WeatherLocationMode.Fixed)
         preferences.updateFixedLocationQuery("大阪市")
@@ -130,6 +225,7 @@ class WidgetPreferencesTest {
                 newsCategories = setOf(NewsCategory.World),
                 weather = true,
                 expectedGeneration = generation,
+                unresolvedNewsCategories = setOf(NewsCategory.World, NewsCategory.Sports),
             ),
         )
         assertFalse(
@@ -137,13 +233,16 @@ class WidgetPreferencesTest {
                 newsCategories = setOf(NewsCategory.Top),
                 weather = false,
                 expectedGeneration = generation + 1L,
+                unresolvedNewsCategories = setOf(NewsCategory.Top),
             ),
         )
         assertEquals(setOf(NewsCategory.World), preferences.currentSettings().pendingNewsRetryCategories)
+        assertEquals(setOf(NewsCategory.World, NewsCategory.Sports), preferences.currentSettings().pendingNewsFailureCategories)
         assertTrue(preferences.currentSettings().pendingWeatherRetry)
 
         assertTrue(preferences.saveRefreshRetryTargets(emptySet(), false, generation))
         assertTrue(preferences.currentSettings().pendingNewsRetryCategories.isEmpty())
+        assertTrue(preferences.currentSettings().pendingNewsFailureCategories.isEmpty())
         assertFalse(preferences.currentSettings().pendingWeatherRetry)
     }
 

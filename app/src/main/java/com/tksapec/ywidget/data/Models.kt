@@ -23,6 +23,7 @@ data class WidgetSettings(
     val refreshStartedAtMillis: Long = 0L,
     val refreshGeneration: Long = 0L,
     val pendingNewsRetryCategories: Set<NewsCategory> = emptySet(),
+    val pendingNewsFailureCategories: Set<NewsCategory> = emptySet(),
     val pendingWeatherRetry: Boolean = false,
     val weatherEnabled: Boolean = false,
     val weatherLocationMode: WeatherLocationMode = WeatherLocationMode.Disabled,
@@ -135,6 +136,19 @@ internal fun transientNewsRetryCategories(
     result.exceptionOrNull()?.takeIf(isTransientFailure)?.let { category }
 }.toSet()
 
+internal fun unresolvedNewsCategoriesAfterAttempt(
+    previousFailures: Set<NewsCategory>,
+    requestedCategories: Set<NewsCategory>,
+    succeededCategories: Set<NewsCategory>,
+    failedCategories: Set<NewsCategory>,
+    retryAttempt: Boolean,
+): Set<NewsCategory> =
+    (if (retryAttempt) previousFailures - succeededCategories.intersect(requestedCategories) else emptySet()) +
+        failedCategories
+
+internal fun canToggleCategory(selected: Set<NewsCategory>, category: NewsCategory): Boolean =
+    category !in selected || selected.size > 1
+
 fun summarizeNewsFetchResults(results: List<Result<List<NewsItem>>>): NewsFetchSummary {
     val news = results
         .flatMap { it.getOrDefault(emptyList()) }
@@ -191,22 +205,40 @@ internal data class RefreshRequestPlan(
     val hasRequests: Boolean get() = news || weather
 }
 
+internal fun refreshResultMessage(
+    newsRequested: Boolean,
+    weatherRequested: Boolean,
+    successfulServiceCount: Int,
+    failedServiceCount: Int,
+): String = when {
+    failedServiceCount == 0 -> "更新完了"
+    successfulServiceCount > 0 -> "一部更新に失敗"
+    newsRequested && weatherRequested -> "ニュース・天気取得失敗"
+    weatherRequested -> "天気取得失敗"
+    newsRequested -> "ニュース取得失敗"
+    else -> "更新失敗"
+}
+
 internal fun planRefreshRequests(
     settings: WidgetSettings,
     nowMillis: Long,
     dueOnly: Boolean,
+    retryAttempt: Boolean = false,
 ): RefreshRequestPlan {
     val weatherConfigured = settings.weatherEnabled && settings.weatherLocationMode != WeatherLocationMode.Disabled
     val pendingCategories = settings.pendingNewsRetryCategories.intersect(settings.selectedCategories)
     val newsCategories = when {
+        retryAttempt -> pendingCategories
         !dueOnly -> settings.selectedCategories
         pendingCategories.isNotEmpty() -> pendingCategories
         settings.isNewsRefreshDue(nowMillis) -> settings.selectedCategories
         else -> emptySet()
     }
-    val weather = weatherConfigured && (
-        !dueOnly || settings.pendingWeatherRetry || settings.isWeatherRefreshDue(nowMillis)
-    )
+    val weather = weatherConfigured && when {
+        retryAttempt -> settings.pendingWeatherRetry
+        !dueOnly -> true
+        else -> settings.pendingWeatherRetry || settings.isWeatherRefreshDue(nowMillis)
+    }
     return RefreshRequestPlan(
         news = newsCategories.isNotEmpty(),
         weather = weather,
@@ -229,8 +261,8 @@ fun WidgetSettings.isRefreshQueuedActive(@Suppress("UNUSED_PARAMETER") now: Long
 internal fun WidgetSettings.isOrphanedQueuedRefresh(hasActiveWork: Boolean, now: Long): Boolean {
     if (!refreshQueued || hasActiveWork) return false
     if (refreshQueuedAtMillis <= 0L) return true
-    if (now < refreshQueuedAtMillis) return false
-    return now - refreshQueuedAtMillis >= QUEUED_REFRESH_RECOVERY_GRACE_MILLIS
+    val ageMagnitude = kotlin.math.abs(now - refreshQueuedAtMillis)
+    return ageMagnitude < 0L || ageMagnitude >= QUEUED_REFRESH_RECOVERY_GRACE_MILLIS
 }
 
 fun WidgetSettings.shouldCleanupStaleRefreshState(now: Long): Boolean {

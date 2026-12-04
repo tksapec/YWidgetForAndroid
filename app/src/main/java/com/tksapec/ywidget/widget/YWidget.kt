@@ -68,6 +68,7 @@ import com.tksapec.ywidget.data.weatherIconForCode
 import com.tksapec.ywidget.work.RainAlertWorker
 import com.tksapec.ywidget.work.RefreshWorker
 import com.tksapec.ywidget.work.WidgetRefreshSetupWorker
+import java.text.BreakIterator
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -196,7 +197,7 @@ private fun Header(settings: WidgetSettings, now: Long) {
         Text(
             text = "\u21BB",
             modifier = GlanceModifier
-                .size(28.dp)
+                .size(32.dp)
                 .clickable(actionRunCallback<RefreshAction>()),
             style = TextStyle(
                 color = ColorProvider(Color.White),
@@ -210,7 +211,10 @@ private fun Header(settings: WidgetSettings, now: Long) {
 
 @Composable
 private fun RowScope.HeaderTitle(settings: WidgetSettings) {
-    val categories = settings.selectedCategories.joinToString("/") { it.label }
+    val categories = truncateWidgetLabel(
+        settings.selectedCategories.joinToString("/") { it.label },
+        maxClusters = 14,
+    )
     Text(
         text = "Yahoo!\u30CB\u30E5\u30FC\u30B9  $categories",
         modifier = GlanceModifier
@@ -245,25 +249,74 @@ internal data class WeatherDisplay(
     val fontSizeSp: Int,
 )
 
+private const val LOCATION_PERMISSION_DENIED_LABEL = "位置情報が許可されていません"
+
 internal fun weatherDisplay(settings: WidgetSettings, now: Long): WeatherDisplay? {
     if (settings.weatherLocationMode == WeatherLocationMode.Disabled) return null
+    if (!settings.weatherEnabled) return WeatherDisplay("天気OFF", isWarning = false, fontSizeSp = 11)
     val code = settings.weatherCode
     val temperature = settings.temperatureCelsius
     val error = settings.lastWeatherError
     val refreshing = settings.isWeatherRefreshingActive(now)
-    if (!settings.weatherEnabled || code == null || temperature == null) {
+    if (code == null || temperature == null) {
         if (refreshing) {
             return WeatherDisplay("\u5929\u6C17\u66F4\u65B0\u4E2D...", isWarning = false, fontSizeSp = 11)
         }
-        return error?.let { WeatherDisplay(it, isWarning = true, fontSizeSp = 11) }
+        val message = when {
+            error == LOCATION_PERMISSION_DENIED_LABEL -> "位置権限なし"
+            error != null -> error
+            else -> "天気未取得"
+        }
+        return WeatherDisplay(message, isWarning = error != null, fontSizeSp = 11)
     }
 
-    val location = settings.locationLabel?.takeIf { it.isNotBlank() }?.let { "$it " }.orEmpty()
+    val location = settings.locationLabel?.takeIf { it.isNotBlank() }
+        ?.let { "${truncateWidgetLabel(it, maxClusters = 5)} " }.orEmpty()
     val weather = "$location${weatherIconForCode(code)} ${temperature.toInt()}\u2103"
+    val intervalMillis = settings.updateIntervalMinutes.coerceAtLeast(1L) * 60_000L
+    val weatherIsStale = settings.weatherUpdatedAtMillis <= 0L ||
+        settings.weatherUpdatedAtMillis > now ||
+        now - settings.weatherUpdatedAtMillis >= intervalMillis
     return when {
+        error == LOCATION_PERMISSION_DENIED_LABEL -> WeatherDisplay("$weather / \u6A29\u9650\u306A\u3057", isWarning = true, fontSizeSp = 10)
         error != null -> WeatherDisplay("$weather / \u66F4\u65B0\u5931\u6557", isWarning = true, fontSizeSp = 10)
+        weatherIsStale -> WeatherDisplay("$weather / \u53E4\u3044", isWarning = true, fontSizeSp = 10)
         else -> WeatherDisplay(weather, isWarning = false, fontSizeSp = 12)
     }
+}
+
+internal fun truncateWidgetLabel(value: String, maxClusters: Int = 5): String {
+    if (maxClusters <= 0 || value.isEmpty()) return ""
+    val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
+    iterator.setText(value)
+    val clusters = mutableListOf<StringBuilder>()
+    var start = iterator.first()
+    var end = iterator.next()
+    while (end != BreakIterator.DONE) {
+        val segment = value.substring(start, end)
+        val first = segment.codePointAt(0)
+        val lastCluster = clusters.lastOrNull()?.toString().orEmpty()
+        val lastCodePoint = if (lastCluster.isNotEmpty()) lastCluster.codePointBefore(lastCluster.length) else null
+        val type = Character.getType(first)
+        val isExtend = type == Character.NON_SPACING_MARK.toInt() ||
+            type == Character.COMBINING_SPACING_MARK.toInt() || type == Character.ENCLOSING_MARK.toInt() ||
+            first in 0xFE00..0xFE0F || first in 0xE0100..0xE01EF || first in 0x1F3FB..0x1F3FF ||
+            first in 0xE0020..0xE007F
+        val isRegionalPair = first in 0x1F1E6..0x1F1FF &&
+            lastCluster.codePointCount(0, lastCluster.length) == 1 &&
+            lastCluster.codePointAt(0) in 0x1F1E6..0x1F1FF
+        val joinsCurrent = clusters.isNotEmpty() &&
+            (isExtend || first == 0x200D || lastCodePoint == 0x200D || isRegionalPair)
+        if (joinsCurrent) {
+            clusters.last().append(segment)
+        } else {
+            if (clusters.size == maxClusters) return clusters.joinToString("") { it.toString() } + "…"
+            clusters += StringBuilder(segment)
+        }
+        start = end
+        end = iterator.next()
+    }
+    return clusters.joinToString("") { it.toString() }
 }
 
 internal data class RainAlertDisplay(
@@ -327,17 +380,20 @@ internal fun rainAlertDisplay(settings: WidgetSettings, now: Long): RainAlertDis
     )
 }
 
+internal fun rainAlertUsesDarkForeground(level: RainAlertLevel, isHeavy: Boolean): Boolean =
+    !isHeavy && (level == RainAlertLevel.Soon || level == RainAlertLevel.Watch)
+
 @Composable
 private fun RainAlertBar(display: RainAlertDisplay) {
     val background = when {
         display.isHeavy -> Color(0xFFC62828)
         display.level == RainAlertLevel.Raining -> Color(0xFFC62828)
-        display.level == RainAlertLevel.Imminent -> Color(0xFFD84315)
+        display.level == RainAlertLevel.Imminent -> Color(0xFFBF360C)
         display.level == RainAlertLevel.Soon -> Color(0xFFEF6C00)
         display.level == RainAlertLevel.Watch -> Color(0xFFF9A825)
         else -> Color.Transparent
     }
-    val foreground = if (display.level == RainAlertLevel.Watch && !display.isHeavy) {
+    val foreground = if (rainAlertUsesDarkForeground(display.level, display.isHeavy)) {
         Color(0xFF151515)
     } else {
         Color.White
@@ -369,7 +425,7 @@ private fun BottomActions(settings: WidgetSettings, now: Long) {
         modifier = GlanceModifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        settings.launcherAppSlots
+        val launcherApps = settings.launcherAppSlots
             .sortedBy { it.slotIndex }
             .mapNotNull { it.app }
             .filter { app ->
@@ -380,9 +436,14 @@ private fun BottomActions(settings: WidgetSettings, now: Long) {
                     false
                 }
             }
-            .forEach { app -> LauncherAppButton(app) }
+        val launcherLabelClusters = when (launcherApps.size) {
+            3 -> 2
+            2 -> 3
+            else -> 5
+        }
+        launcherApps.forEach { app -> LauncherAppButton(app, launcherLabelClusters) }
         Text(
-            text = statusText(settings, now),
+            text = widgetFooterStatus(settings, now),
             modifier = GlanceModifier
                 .defaultWeight()
                 .padding(horizontal = 6.dp),
@@ -390,6 +451,8 @@ private fun BottomActions(settings: WidgetSettings, now: Long) {
                 color = ColorProvider(
                     if (
                         settings.lastNewsError == null &&
+                        settings.lastWeatherError == null &&
+                        settings.lastRefreshResult !in setOf(RefreshResult.PartialSuccess, RefreshResult.Failed, RefreshResult.Cancelled) &&
                         !settings.isNewsRefreshingActive(now) &&
                         !settings.isRefreshQueuedActive(now) &&
                         !settings.hasStaleRefreshState(now)
@@ -404,14 +467,14 @@ private fun BottomActions(settings: WidgetSettings, now: Long) {
             ),
             maxLines = 1,
         )
-        TodayButton()
+        TodayButton(now)
     }
 }
 
 @Composable
-private fun LauncherAppButton(app: LauncherAppShortcut) {
+private fun LauncherAppButton(app: LauncherAppShortcut, maxClusters: Int) {
     Text(
-        text = app.displayName.take(6),
+        text = truncateWidgetLabel(app.displayName, maxClusters),
         modifier = GlanceModifier
             .padding(top = 2.dp, end = 6.dp)
             .clickable(openLauncherAppAction(app.packageName)),
@@ -425,9 +488,9 @@ private fun LauncherAppButton(app: LauncherAppShortcut) {
 }
 
 @Composable
-private fun TodayButton() {
+private fun TodayButton(nowMillis: Long) {
     Text(
-        text = "\u4ECA\u65E5\u306F\u4F55\u306E\u65E5",
+        text = "${todayDateLabel(nowMillis)} \u4F55\u306E\u65E5",
         modifier = GlanceModifier
             .padding(top = 2.dp)
             .clickable(actionRunCallback<OpenTodayWikipediaAction>()),
@@ -509,6 +572,32 @@ private fun openLauncherAppAction(packageName: String) = actionRunCallback<OpenL
 internal fun statusText(settings: WidgetSettings, now: Long): String {
     if (settings.hasStaleRefreshState(now)) return "\u524D\u56DE\u66F4\u65B0\u304C\u4E2D\u65AD\u3055\u308C\u307E\u3057\u305F"
     if (settings.lastRefreshResult == RefreshResult.Stale) return "\u524D\u56DE\u66F4\u65B0\u304C\u4E2D\u65AD\u3055\u308C\u307E\u3057\u305F"
+    if (settings.refreshQueued) {
+        return if (settings.pendingNewsRetryCategories.isNotEmpty() || settings.pendingWeatherRetry) {
+            "\u518D\u8A66\u884C\u5F85\u3061"
+        } else {
+            "\u66F4\u65B0\u4E88\u7D04\u4E2D..."
+        }
+    }
+    if (settings.isNewsRefreshingActive(now) || settings.isWeatherRefreshingActive(now)) {
+        return if (settings.lastRefreshFinishedAtMillis > 0L) {
+            "\u66F4\u65B0\u4E2D / \u6700\u7D42: ${formatUpdatedAt(settings.lastRefreshFinishedAtMillis)}"
+        } else when {
+            settings.newsRefreshing && !settings.weatherRefreshing -> "\u30CB\u30E5\u30FC\u30B9\u66F4\u65B0\u4E2D..."
+            settings.weatherRefreshing && !settings.newsRefreshing -> "\u5929\u6C17\u66F4\u65B0\u4E2D..."
+            else -> "\u66F4\u65B0\u4E2D..."
+        }
+    }
+    when (settings.lastRefreshResult) {
+        RefreshResult.PartialSuccess -> return "\u4E00\u90E8\u5931\u6557 / \u6700\u7D42: ${formatUpdatedAt(settings.lastRefreshFinishedAtMillis)}"
+        RefreshResult.Failed -> return if (settings.newsUpdatedAtMillis > 0L) {
+            "\u66F4\u65B0\u5931\u6557 / \u6700\u7D42\u6210\u529F: ${formatUpdatedAt(settings.newsUpdatedAtMillis)}"
+        } else {
+            settings.lastRefreshMessage?.takeIf { it.isNotBlank() } ?: "\u66F4\u65B0\u5931\u6557"
+        }
+        RefreshResult.Cancelled -> return "\u66F4\u65B0\u4E2D\u65AD"
+        else -> Unit
+    }
     if (settings.news.isEmpty()) {
         if (settings.isRefreshQueuedActive(now)) return "\u66F4\u65B0\u4E88\u7D04\u4E2D..."
         if (settings.isNewsRefreshingActive(now)) return "\u30CB\u30E5\u30FC\u30B9\u66F4\u65B0\u4E2D..."
@@ -525,17 +614,47 @@ internal fun statusText(settings: WidgetSettings, now: Long): String {
 
 internal fun emptyNewsText(settings: WidgetSettings, now: Long): String {
     if (settings.isNewsRefreshingActive(now)) return "\u30CB\u30E5\u30FC\u30B9\u66F4\u65B0\u4E2D..."
-    if (settings.isRefreshQueuedActive(now)) return "\u66F4\u65B0\u4E88\u7D04\u4E2D..."
+    if (settings.isRefreshQueuedActive(now)) {
+        return if (settings.pendingNewsRetryCategories.isNotEmpty() || settings.pendingWeatherRetry) {
+            "\u518D\u8A66\u884C\u5F85\u3061"
+        } else {
+            "\u66F4\u65B0\u4E88\u7D04\u4E2D..."
+        }
+    }
     if (settings.hasStaleRefreshState(now)) return "\u524D\u56DE\u66F4\u65B0\u304C\u4E2D\u65AD\u3055\u308C\u307E\u3057\u305F"
     if (settings.lastRefreshResult == RefreshResult.Stale) return "\u524D\u56DE\u66F4\u65B0\u304C\u4E2D\u65AD\u3055\u308C\u307E\u3057\u305F"
     if (settings.lastNewsError != null) return "\u30CB\u30E5\u30FC\u30B9\u53D6\u5F97\u5931\u6557"
     return "\u672A\u53D6\u5F97 / \u21BB\u3067\u66F4\u65B0"
 }
 
+internal fun widgetFooterStatus(settings: WidgetSettings, now: Long): String {
+    if (settings.hasStaleRefreshState(now) || settings.lastRefreshResult == RefreshResult.Stale) return "中断"
+    if (settings.refreshQueued) {
+        return if (settings.pendingNewsRetryCategories.isNotEmpty() || settings.pendingWeatherRetry) "再試行" else "予約中"
+    }
+    if (settings.isNewsRefreshingActive(now) || settings.isWeatherRefreshingActive(now)) return "更新中"
+    return when (settings.lastRefreshResult) {
+        RefreshResult.Success -> "完了 ${formatUpdatedAt(settings.lastRefreshFinishedAtMillis)}"
+        RefreshResult.PartialSuccess -> "一部失敗"
+        RefreshResult.Failed -> "取得失敗"
+        RefreshResult.Cancelled -> "中断"
+        RefreshResult.Stale -> "中断"
+        null -> when {
+            settings.lastNewsError != null || settings.lastWeatherError != null -> "取得失敗"
+            settings.newsUpdatedAtMillis > 0L -> "更新 ${formatUpdatedAt(settings.newsUpdatedAtMillis)}"
+            else -> "未取得"
+        }
+    }
+}
+
 private fun formatUpdatedAt(updatedAtMillis: Long): String {
     if (updatedAtMillis <= 0L) return "--:--"
     return SimpleDateFormat("HH:mm", Locale.JAPAN).format(Date(updatedAtMillis))
 }
+
+internal fun todayDateLabel(nowMillis: Long): String = SimpleDateFormat("M/d", Locale.JAPAN).apply {
+    timeZone = TimeZone.getTimeZone("Asia/Tokyo")
+}.format(Date(nowMillis))
 
 private fun todayWikipediaUri(): Uri {
     val today = Calendar.getInstance(TimeZone.getTimeZone("Asia/Tokyo"), Locale.JAPAN)

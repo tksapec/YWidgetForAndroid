@@ -45,9 +45,11 @@ import com.tksapec.ywidget.data.needsRefreshStateCleanupAfterFinish
 import com.tksapec.ywidget.data.planRefreshRequests
 import com.tksapec.ywidget.data.refreshDiagnosticSummary
 import com.tksapec.ywidget.data.resolveWorkerRefreshGeneration
+import com.tksapec.ywidget.data.refreshResultMessage
 import com.tksapec.ywidget.data.shouldRetryTransientFailure
 import com.tksapec.ywidget.data.summarizeNewsFetchResults
 import com.tksapec.ywidget.data.transientNewsRetryCategories
+import com.tksapec.ywidget.data.unresolvedNewsCategoriesAfterAttempt
 import com.tksapec.ywidget.data.userFacingWeatherErrorMessage
 import com.tksapec.ywidget.network.RssClient
 import com.tksapec.ywidget.network.isTransientNetworkFailure
@@ -80,15 +82,29 @@ class RefreshWorker(
             currentGeneration = currentGeneration,
         ) ?: return Result.success()
         val refreshDueOnly = inputData.getBoolean(REFRESH_DUE_ONLY_INPUT_KEY, false)
-        val requestPlan = planRefreshRequests(initialSettings, System.currentTimeMillis(), refreshDueOnly)
-        if (!requestPlan.hasRequests) return Result.success()
+        val requestPlan = planRefreshRequests(
+            initialSettings,
+            System.currentTimeMillis(),
+            dueOnly = refreshDueOnly,
+            retryAttempt = runAttemptCount > 0,
+        )
+        if (!requestPlan.hasRequests) {
+            preferences.clearRefreshQueuedIfGeneration(expectedGeneration)
+            return Result.success()
+        }
 
         var ownsRefreshState = false
         var retryNewsCategories = emptySet<NewsCategory>()
+        var unresolvedNewsFailureCategories = if (requestPlan.news && runAttemptCount == 0) {
+            emptySet()
+        } else {
+            initialSettings.pendingNewsFailureCategories
+        }
         var retryWeather = false
         var retryQueued = false
         var newsHandled = false
         var weatherHandled = false
+        var unresolvedNewsRetryRemainder = false
         var successfulServiceCount = 0
         var failedServiceCount = 0
         var result = Result.success()
@@ -135,18 +151,34 @@ class RefreshWorker(
                     retryNewsCategories = transientNewsRetryCategories(categories.zip(categoryResults)) {
                         isTransientFailure(it)
                     }
+                    val categoryPairs = categories.zip(categoryResults)
+                    val failedCategories = categoryPairs
+                        .filter { (_, outcome) -> outcome.isFailure || outcome.getOrDefault(emptyList()).isEmpty() }
+                        .map { (category, _) -> category }
+                        .toSet()
+                    val succeededCategories = categoryPairs
+                        .filter { (_, outcome) -> outcome.isSuccess && outcome.getOrDefault(emptyList()).isNotEmpty() }
+                        .map { (category, _) -> category }
+                        .toSet()
+                    unresolvedNewsFailureCategories = unresolvedNewsCategoriesAfterAttempt(
+                        previousFailures = settings.pendingNewsFailureCategories,
+                        requestedCategories = requestPlan.newsCategories,
+                        succeededCategories = succeededCategories,
+                        failedCategories = failedCategories,
+                        retryAttempt = runAttemptCount > 0,
+                    )
+                    unresolvedNewsRetryRemainder = unresolvedNewsFailureCategories.isNotEmpty() &&
+                        newsSummary.failedCategoryCount == 0
 
                     if (newsSummary.hasNews) {
-                        val refreshedCategories = categories.zip(categoryResults)
-                            .filter { (_, result) -> result.isSuccess }
-                            .map { (category, _) -> category }
-                            .toSet()
+                        val refreshedCategories = succeededCategories
                         val saved = preferences.saveNews(
                             news = newsSummary.news,
                             updatedAtMillis = System.currentTimeMillis(),
                             replaceCategories = refreshedCategories,
+                            requestedCategories = settings.selectedCategories,
                             warningMessage = PARTIAL_NEWS_ERROR_MESSAGE.takeIf {
-                                newsSummary.failedCategoryCount > 0
+                                newsSummary.failedCategoryCount > 0 || unresolvedNewsRetryRemainder
                             },
                             expectedGeneration = expectedGeneration,
                         )
@@ -226,24 +258,31 @@ class RefreshWorker(
                     }
                 }
             }
+            val afterRefresh = preferences.currentSettings()
+            val priorNewsUnresolved = !requestPlan.news &&
+                afterRefresh.pendingNewsFailureCategories.isNotEmpty()
+            val priorWeatherUnresolved = !requestPlan.weather && afterRefresh.lastWeatherError != null
+            val priorUnresolvedErrorCount = (if (priorNewsUnresolved || unresolvedNewsRetryRemainder) 1 else 0) +
+                (if (priorWeatherUnresolved) 1 else 0)
+            failedServiceCount += priorUnresolvedErrorCount
             finalRefreshResult = when {
                 failedServiceCount == 0 -> RefreshResult.Success
                 successfulServiceCount > 0 -> RefreshResult.PartialSuccess
                 else -> RefreshResult.Failed
             }
-            finalRefreshMessage = when {
-                finalRefreshResult == RefreshResult.Success -> "更新完了"
-                requestPlan.weather && failedServiceCount > 0 && successfulServiceCount == 0 -> "天気取得失敗"
-                requestPlan.news && requestPlan.weather && successfulServiceCount == 0 -> "更新失敗"
-                requestPlan.news && failedServiceCount > 0 && successfulServiceCount == 0 -> "ニュース取得失敗"
-                else -> "一部更新に失敗"
-            }
+            finalRefreshMessage = refreshResultMessage(
+                newsRequested = requestPlan.news || priorNewsUnresolved,
+                weatherRequested = requestPlan.weather || priorWeatherUnresolved,
+                successfulServiceCount = successfulServiceCount,
+                failedServiceCount = failedServiceCount,
+            )
             val retryNeeded = retryNewsCategories.isNotEmpty() || retryWeather
             retryQueued = shouldRetryTransientFailure(retryNeeded, runAttemptCount)
             preferences.saveRefreshRetryTargets(
                 newsCategories = retryNewsCategories.takeIf { retryQueued }.orEmpty(),
                 weather = retryWeather && retryQueued,
                 expectedGeneration = expectedGeneration,
+                unresolvedNewsCategories = unresolvedNewsFailureCategories,
             )
             result = when {
                 retryQueued -> Result.retry()
@@ -262,6 +301,13 @@ class RefreshWorker(
                 if (!newsHandled && requestPlan.news) retryNewsCategories = requestPlan.newsCategories
                 if (!weatherHandled && requestPlan.weather) retryWeather = true
             }
+            if (!newsHandled && requestPlan.news) {
+                unresolvedNewsFailureCategories = if (runAttemptCount > 0) {
+                    initialSettings.pendingNewsFailureCategories + requestPlan.newsCategories
+                } else {
+                    requestPlan.newsCategories
+                }
+            }
             retryQueued = shouldRetryTransientFailure(
                 retryNewsCategories.isNotEmpty() || retryWeather,
                 runAttemptCount,
@@ -271,6 +317,7 @@ class RefreshWorker(
                     newsCategories = retryNewsCategories.takeIf { retryQueued }.orEmpty(),
                     weather = retryWeather && retryQueued,
                     expectedGeneration = expectedGeneration,
+                    unresolvedNewsCategories = unresolvedNewsFailureCategories,
                 )
             }
             result = if (retryQueued) Result.retry() else Result.failure()

@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 
 CACHE = Path("/workspace/.ywidget-tools/gradle-home/caches/modules-2/files-2.1")
 OUTPUT = Path("tools/batch04-cached-artifacts.txt")
+DIFFERENCES = Path("tools/batch05-artifact-version-differences.txt")
 ROOTS = [
     ("androidx.activity", "activity-compose", "1.9.3"),
     ("androidx.compose.material3", "material3", "1.3.1"),
@@ -129,10 +130,12 @@ def main():
 
     artifacts = []
     missing = []
+    differences = []
     for (group, artifact), candidates in versions.items():
         if group.startswith(("org.jetbrains.kotlin", "org.jetbrains.kotlinx")):
             continue
         selected = max(candidates, key=version_key)
+        requested = selected
         directory = CACHE / group / artifact / selected
         binaries = list(directory.rglob("*.jar")) + list(directory.rglob("*.aar"))
         if not binaries:
@@ -149,6 +152,8 @@ def main():
                 binaries = list(directory.rglob("*.jar")) + list(directory.rglob("*.aar"))
         if binaries:
             artifacts.append(f"{group}/{artifact}/{selected}")
+            if selected != requested:
+                differences.append(f"{group}/{artifact} requested={requested} used={selected}")
         else:
             missing.append(f"{group}:{artifact}:{selected}")
 
@@ -157,7 +162,15 @@ def main():
         + "\n".join(sorted(artifacts))
         + "\n"
     )
-    print(f"Wrote {len(artifacts)} exact binary coordinates to {OUTPUT}; {len(missing)} metadata-only coordinates omitted.")
+    DIFFERENCES.write_text(
+        "# Requested cached artifact versions not present as binaries in the Batch 04 Cloud cache.\n"
+        + ("\n".join(sorted(differences)) + "\n" if differences else "# No version substitutions required.\n")
+        + ("# Missing binary coordinates: " + ", ".join(sorted(missing)) + "\n" if missing else "")
+    )
+    print(
+        f"Wrote {len(artifacts)} cached binary coordinates to {OUTPUT}; "
+        f"{len(differences)} version substitutions and {len(missing)} missing coordinates recorded in {DIFFERENCES}."
+    )
 
 
 if __name__ == "__main__":

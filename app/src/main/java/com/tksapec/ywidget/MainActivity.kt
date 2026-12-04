@@ -19,7 +19,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -33,16 +36,23 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import com.tksapec.ywidget.data.DisplayStyle
 import com.tksapec.ywidget.data.LauncherAppSlot
@@ -51,6 +61,7 @@ import com.tksapec.ywidget.data.NewsCategory
 import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
+import com.tksapec.ywidget.data.canToggleCategory
 import com.tksapec.ywidget.widget.YWidgetReceiver
 import com.tksapec.ywidget.widget.safeUpdateAll
 import com.tksapec.ywidget.work.RainAlertWorker
@@ -59,7 +70,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
     private val preferences by lazy { WidgetPreferences(this) }
@@ -74,14 +89,25 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val settings by preferences.settingsFlow.collectAsStateWithLifecycle(
-                initialValue = WidgetSettings(),
-            )
+            val settingsState by preferences.settingsFlow
+                .map<WidgetSettings, SettingsLoadState> { SettingsLoadState.Loaded(it) }
+                .catch { emit(SettingsLoadState.Failed) }
+                .collectAsStateWithLifecycle(initialValue = SettingsLoadState.Loading)
 
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    SettingsScreen(
-                        settings = settings,
+                    when (val state = settingsState) {
+                        SettingsLoadState.Loading -> Text(
+                            text = "設定を読み込んでいます…",
+                            modifier = Modifier.padding(24.dp),
+                        )
+                        SettingsLoadState.Failed -> Text(
+                            text = "設定を読み込めませんでした。アプリを再度開いてください。",
+                            modifier = Modifier.padding(24.dp),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        is SettingsLoadState.Loaded -> SettingsScreen(
+                        settings = state.settings,
                         onCategoriesChanged = { categories ->
                             lifecycleScope.launch {
                                 preferences.updateSelectedCategories(categories)
@@ -100,11 +126,20 @@ class MainActivity : ComponentActivity() {
                                 safeUpdateAll(this@MainActivity)
                             }
                         },
-                        onIntervalSelected = { minutes ->
+                        onIntervalSelected = { minutes, report ->
                             lifecycleScope.launch {
-                                preferences.updateInterval(minutes)
-                                if (this@MainActivity.hasPlacedWidgets()) {
-                                    RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
+                                try {
+                                    preferences.updateInterval(minutes)
+                                    if (this@MainActivity.hasPlacedWidgets()) {
+                                        RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
+                                        report("更新間隔を保存しました。実行時刻はAndroidの制約により前後します。")
+                                    } else {
+                                        report("更新間隔を保存しました。ウィジェット未配置のため定期更新は登録していません。")
+                                    }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    report("更新間隔を保存または予約できませんでした")
                                 }
                             }
                         },
@@ -130,17 +165,39 @@ class MainActivity : ComponentActivity() {
                                 safeUpdateAll(this@MainActivity)
                             }
                         },
-                        onFixedLocationSaved = { query ->
+                        onFixedLocationSaved = { query, report ->
                             lifecycleScope.launch {
-                                preferences.updateFixedLocationQuery(query)
-                                preferences.updateWeatherLocationMode(WeatherLocationMode.Fixed)
-                                enqueueImmediateRefresh()
+                                try {
+                                    preferences.updateFixedLocationQuery(query)
+                                    preferences.updateWeatherLocationMode(WeatherLocationMode.Fixed)
+                                    val enqueueMessage = enqueueImmediateRefresh()
+                                    report(when {
+                                        enqueueMessage == REFRESH_ENQUEUED_MESSAGE -> "固定地域を保存し、更新を予約しました。"
+                                        enqueueMessage == NO_WIDGETS_MESSAGE -> "固定地域を保存しました。ウィジェット未配置のため更新は予約していません。"
+                                        else -> "固定地域を保存しましたが、更新を予約できませんでした。通信状態を確認してください。"
+                                    })
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    report("固定地域を保存できませんでした")
+                                }
                             }
                         },
-                        onLauncherAppSlotsChanged = { slots ->
+                        onLauncherAppSlotsChanged = { slots, report ->
                             lifecycleScope.launch {
-                                preferences.updateLauncherAppSlots(slots)
-                                safeUpdateAll(this@MainActivity)
+                                try {
+                                    if (!preferences.updateLauncherAppSlots(slots)) {
+                                        report("ランチャー設定を保存できませんでした")
+                                    } else if (!safeUpdateAll(this@MainActivity)) {
+                                        report("設定を保存しましたが、ウィジェット表示を更新できませんでした")
+                                    } else {
+                                        report(null)
+                                    }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    report("ランチャー設定を保存できませんでした")
+                                }
                             }
                         },
                         onRefreshStateReset = {
@@ -149,26 +206,39 @@ class MainActivity : ComponentActivity() {
                                 safeUpdateAll(this@MainActivity)
                             }
                         },
-                        onRefreshNow = {
-                            lifecycleScope.launch { enqueueImmediateRefresh() }
+                        onRefreshNow = { report ->
+                            lifecycleScope.launch { report(enqueueImmediateRefresh()) }
                         },
                     )
+                    }
                 }
             }
         }
     }
 
-    private suspend fun enqueueImmediateRefresh() {
+    private suspend fun enqueueImmediateRefresh(): String? {
+        if (!hasPlacedWidgets()) return NO_WIDGETS_MESSAGE
         try {
             RefreshWorker.enqueueImmediateByUser(this)
             RainAlertWorker.enqueueImmediateIfConfigured(this)
             safeUpdateAll(this)
+            return REFRESH_ENQUEUED_MESSAGE
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
             safeUpdateAll(this)
+            return "更新を予約できませんでした。通信状態を確認して再度お試しください。"
         }
     }
+}
+
+private const val REFRESH_ENQUEUED_MESSAGE = "更新を予約しました。通信可能時に実行されます。"
+private const val NO_WIDGETS_MESSAGE = "ウィジェットが配置されていません"
+
+private sealed interface SettingsLoadState {
+    data object Loading : SettingsLoadState
+    data class Loaded(val settings: WidgetSettings) : SettingsLoadState
+    data object Failed : SettingsLoadState
 }
 
 @Composable
@@ -177,21 +247,48 @@ private fun SettingsScreen(
     onCategoriesChanged: (Set<NewsCategory>) -> Unit,
     onDisplayCountSelected: (Int) -> Unit,
     onDisplayStyleSelected: (DisplayStyle) -> Unit,
-    onIntervalSelected: (Long) -> Unit,
+    onIntervalSelected: (Long, (String?) -> Unit) -> Unit,
     onWeatherLocationModeSelected: (WeatherLocationMode) -> Unit,
     onRainAlertEnabledChanged: (Boolean) -> Unit,
-    onFixedLocationSaved: (String) -> Unit,
-    onLauncherAppSlotsChanged: (List<LauncherAppSlot>) -> Unit,
+    onFixedLocationSaved: (String, (String?) -> Unit) -> Unit,
+    onLauncherAppSlotsChanged: (List<LauncherAppSlot>, (String?) -> Unit) -> Unit,
     onRefreshStateReset: () -> Unit,
-    onRefreshNow: () -> Unit,
+    onRefreshNow: ((String?) -> Unit) -> Unit,
 ) {
     val context = LocalContext.current
-    val launcherAppOptions = remember(context) { loadLauncherAppOptions(context) }
-    var fixedLocationInput by remember(settings.fixedLocationQuery) {
-        mutableStateOf(settings.fixedLocationQuery)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var appRefreshKey by remember { mutableStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) appRefreshKey++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    var locationGranted by remember {
+    val launcherAppOptions by produceState(emptyList(), context, appRefreshKey) {
+        try {
+            value = withContext(Dispatchers.IO) { loadLauncherAppOptions(context) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            value = emptyList()
+        }
+    }
+    var fixedLocationInput by rememberSaveable { mutableStateOf(settings.fixedLocationQuery) }
+    var fixedLocationEdited by rememberSaveable { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(settings.fixedLocationQuery) {
+        if (!fixedLocationEdited) fixedLocationInput = settings.fixedLocationQuery
+    }
+    var operationMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    var locationGranted by rememberSaveable {
         mutableStateOf(context.hasLocationPermission())
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) locationGranted = context.hasLocationPermission()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var diagnosticsExpanded by remember { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -217,6 +314,20 @@ private fun SettingsScreen(
             style = MaterialTheme.typography.titleLarge,
         )
 
+        operationMessage?.let { message ->
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (message.contains("失敗") || message.contains("できません")) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+            )
+        }
+
+        Text("ニュース表示", style = MaterialTheme.typography.titleMedium)
+
         SettingBlock(label = "表示カテゴリ") {
             CategorySelector(
                 selected = settings.selectedCategories,
@@ -241,7 +352,10 @@ private fun SettingsScreen(
         SettingRow(label = "更新間隔") {
             IntervalMenu(
                 selected = settings.updateIntervalMinutes,
-                onSelected = onIntervalSelected,
+                onSelected = { minutes ->
+                    operationMessage = "更新間隔を保存しています…"
+                    onIntervalSelected(minutes) { operationMessage = it }
+                },
             )
         }
 
@@ -249,9 +363,14 @@ private fun SettingsScreen(
             LauncherAppSelector(
                 selectedSlots = settings.launcherAppSlots,
                 availableApps = launcherAppOptions,
-                onChanged = onLauncherAppSlotsChanged,
+                onChanged = { slots ->
+                    operationMessage = "ランチャー設定を保存しています…"
+                    onLauncherAppSlotsChanged(slots) { operationMessage = it }
+                },
             )
         }
+
+        Text("天気・雨予報", style = MaterialTheme.typography.titleMedium)
 
         SettingBlock(label = "天気地域") {
             WeatherLocationSelector(
@@ -272,12 +391,25 @@ private fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Checkbox(
-                    checked = settings.rainAlertEnabled,
-                    onCheckedChange = onRainAlertEnabledChanged,
-                    enabled = settings.weatherLocationMode != WeatherLocationMode.Disabled,
-                )
-                Text(if (settings.rainAlertEnabled) "有効" else "無効")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = settings.rainAlertEnabled,
+                            enabled = settings.weatherLocationMode != WeatherLocationMode.Disabled,
+                            role = Role.Checkbox,
+                            onValueChange = onRainAlertEnabledChanged,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = settings.rainAlertEnabled,
+                        onCheckedChange = null,
+                        enabled = settings.weatherLocationMode != WeatherLocationMode.Disabled,
+                    )
+                    Text(if (settings.rainAlertEnabled) "有効" else "無効")
+                }
             }
             Text(
                 text = if (settings.weatherLocationMode == WeatherLocationMode.Disabled) {
@@ -307,13 +439,20 @@ private fun SettingsScreen(
         SettingBlock(label = "固定地域") {
             OutlinedTextField(
                 value = fixedLocationInput,
-                onValueChange = { fixedLocationInput = it },
+                onValueChange = {
+                    fixedLocationInput = it
+                    fixedLocationEdited = true
+                },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("例: 東京都新宿区") },
             )
             Button(
-                onClick = { onFixedLocationSaved(fixedLocationInput) },
+                onClick = {
+                    fixedLocationEdited = false
+                    operationMessage = "固定地域を保存しています…"
+                    onFixedLocationSaved(fixedLocationInput) { operationMessage = it }
+                },
                 enabled = fixedLocationInput.isNotBlank(),
             ) {
                 Text("保存して更新")
@@ -342,20 +481,29 @@ private fun SettingsScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "更新間隔の10分は設定として保存しますが、Androidの制約により定期実行は15分以上で登録されます。雨予報は有効時のみ別の約15分周期で確認します。",
+            text = "更新間隔の10分は設定として保存しますが、WorkManagerの定期実行は15分以上で、実行時刻はAndroidの制約により前後します。雨予報は有効時のみ別の約15分周期で確認します。",
             style = MaterialTheme.typography.bodySmall,
         )
 
         SettingBlock(label = "更新操作") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onRefreshNow) {
+                Button(onClick = {
+                    operationMessage = "更新を予約しています…"
+                    onRefreshNow { operationMessage = it }
+                }) {
                     Text("今すぐ再取得")
                 }
                 OutlinedButton(onClick = onRefreshStateReset) {
                     Text("状態をリセット")
                 }
             }
+            Text(
+                text = "更新状態と結果表示のみをリセットします。設定や取得済みデータは保持します。",
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
+
+        Text("診断", style = MaterialTheme.typography.titleMedium)
 
         SettingBlock(label = "更新診断") {
             OutlinedButton(onClick = { diagnosticsExpanded = !diagnosticsExpanded }) {
@@ -435,22 +583,28 @@ private fun CategorySelector(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         NewsCategory.entries.forEach { category ->
+            val canChange = canToggleCategory(selected, category)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .toggleable(
+                        value = category in selected,
+                        enabled = canChange,
+                        role = Role.Checkbox,
+                        onValueChange = { checked ->
+                            val next = if (checked) selected + category else selected - category
+                            if (next.isNotEmpty()) onChanged(next)
+                        },
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Checkbox(
                     checked = category in selected,
-                    onCheckedChange = { checked ->
-                        val next = if (checked) {
-                            selected + category
-                        } else {
-                            selected - category
-                        }
-                        if (next.isNotEmpty()) onChanged(next)
-                    },
+                    onCheckedChange = null,
+                    enabled = canChange,
                 )
-                Text(category.label)
+                Text(category.label, modifier = Modifier.weight(1f))
             }
         }
     }
@@ -571,16 +725,25 @@ private fun WeatherLocationSelector(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         WeatherLocationMode.entries.forEach { mode ->
+            val enabled = mode != WeatherLocationMode.Current || locationGranted
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .selectable(
+                        selected = selected == mode,
+                        enabled = enabled,
+                        role = Role.RadioButton,
+                        onClick = { onSelected(mode) },
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 RadioButton(
                     selected = selected == mode,
-                    onClick = { onSelected(mode) },
-                    enabled = mode != WeatherLocationMode.Current || locationGranted,
+                    onClick = null,
+                    enabled = enabled,
                 )
-                Text(mode.label)
+                Text(mode.label, modifier = Modifier.weight(1f))
             }
         }
     }

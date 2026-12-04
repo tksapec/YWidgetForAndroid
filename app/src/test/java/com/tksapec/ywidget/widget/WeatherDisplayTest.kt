@@ -15,6 +15,27 @@ class WeatherDisplayTest {
     }
 
     @Test
+    fun configuredButDisabledWeatherHasExplicitState() {
+        val display = weatherDisplay(
+            WidgetSettings(weatherLocationMode = WeatherLocationMode.Fixed),
+            now = 10_000L,
+        )!!
+        assertEquals("天気OFF", display.text)
+        assertFalse(display.isWarning)
+    }
+
+    @Test
+    fun missingWeatherCacheIsNotShownAsCurrent() {
+        assertEquals(
+            "天気未取得",
+            weatherDisplay(
+                WidgetSettings(weatherEnabled = true, weatherLocationMode = WeatherLocationMode.Fixed),
+                now = 10_000L,
+            )?.text,
+        )
+    }
+
+    @Test
     fun activeWeatherRefreshShowsUpdating() {
         val settings = WidgetSettings(
             weatherEnabled = true,
@@ -44,6 +65,20 @@ class WeatherDisplayTest {
     }
 
     @Test
+    fun missingLocationPermissionIsDistinctFromGenericWeatherFailure() {
+        val display = weatherDisplay(
+            WidgetSettings(
+                weatherEnabled = true,
+                weatherLocationMode = WeatherLocationMode.Current,
+                lastWeatherError = "位置情報が許可されていません",
+            ),
+            now = 10_000L,
+        )!!
+        assertEquals("位置権限なし", display.text)
+        assertTrue(display.isWarning)
+    }
+
+    @Test
     fun failedRefreshKeepsLastSuccessfulWeather() {
         val settings = WidgetSettings(
             weatherEnabled = true,
@@ -68,6 +103,7 @@ class WeatherDisplayTest {
             locationLabel = "東京",
             weatherCode = 1,
             temperatureCelsius = 24.8,
+            weatherUpdatedAtMillis = 1_000L,
             weatherRefreshing = true,
             refreshStartedAtMillis = 1_000L,
         )
@@ -87,6 +123,7 @@ class WeatherDisplayTest {
             locationLabel = "東京",
             weatherCode = 0,
             temperatureCelsius = 25.2,
+            weatherUpdatedAtMillis = 1_000L,
             weatherRefreshing = true,
             refreshStartedAtMillis = 1_000L,
             lastRefreshFinishedAtMillis = 2_000L,
@@ -104,6 +141,7 @@ class WeatherDisplayTest {
             locationLabel = "東京",
             weatherCode = 0,
             temperatureCelsius = 25.2,
+            weatherUpdatedAtMillis = 1_000L,
         )
 
         val display = weatherDisplay(settings, now = 10_000L)!!

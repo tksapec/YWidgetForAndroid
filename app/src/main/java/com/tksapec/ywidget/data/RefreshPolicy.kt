@@ -15,25 +15,37 @@ internal fun normalizeUpdateIntervalMinutes(value: Long): Long {
 internal data class RefreshRetryTargets(
     val newsCategories: Set<NewsCategory> = emptySet(),
     val weather: Boolean = false,
+    val unresolvedNewsCategories: Set<NewsCategory> = emptySet(),
 )
 
 internal fun encodeRefreshRetryTargets(targets: RefreshRetryTargets): String? {
     val categories = NewsCategory.entries.filter { it in targets.newsCategories }.joinToString(",") { it.name }
-    if (categories.isEmpty() && !targets.weather) return null
-    return "v1|$categories|${if (targets.weather) 1 else 0}"
+    val unresolved = NewsCategory.entries.filter { it in targets.unresolvedNewsCategories }
+        .joinToString(",") { it.name }
+    if (categories.isEmpty() && !targets.weather && unresolved.isEmpty()) return null
+    return "v2|$categories|${if (targets.weather) 1 else 0}|$unresolved"
 }
 
 internal fun decodeRefreshRetryTargets(value: String?): RefreshRetryTargets {
     if (value.isNullOrBlank()) return RefreshRetryTargets()
-    val parts = value.split('|', limit = 3)
-    if (parts.size != 3 || parts[0] != "v1" || parts[2] !in setOf("0", "1")) {
+    val parts = value.split('|', limit = 4)
+    if (parts.size == 3 && parts[0] == "v1" && parts[2] in setOf("0", "1")) {
+        val legacyCategories = decodeNewsCategories(parts[1])
+        return RefreshRetryTargets(legacyCategories, parts[2] == "1", legacyCategories)
+    }
+    if (parts.size != 4 || parts[0] != "v2" || parts[2] !in setOf("0", "1")) {
         return RefreshRetryTargets()
     }
-    val categories = parts[1].split(',')
-        .mapNotNull { name -> NewsCategory.entries.firstOrNull { it.name == name } }
-        .toSet()
-    return RefreshRetryTargets(categories, parts[2] == "1")
+    return RefreshRetryTargets(
+        newsCategories = decodeNewsCategories(parts[1]),
+        weather = parts[2] == "1",
+        unresolvedNewsCategories = decodeNewsCategories(parts[3]),
+    )
 }
+
+private fun decodeNewsCategories(value: String): Set<NewsCategory> = value.split(',')
+    .mapNotNull { name -> NewsCategory.entries.firstOrNull { it.name == name } }
+    .toSet()
 
 internal fun refreshGenerationMatches(currentGeneration: Long, expectedGeneration: Long): Boolean {
     return currentGeneration == expectedGeneration
