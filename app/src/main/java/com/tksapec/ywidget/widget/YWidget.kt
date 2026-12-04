@@ -765,6 +765,12 @@ class YWidgetReceiver : GlanceAppWidgetReceiver() {
         WidgetRefreshSetupWorker.enqueue(context, refreshImmediately = false)
     }
 
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        // Reconcile after every deletion, including removal of a non-final instance.
+        WidgetRefreshSetupWorker.enqueue(context, refreshImmediately = false)
+    }
+
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
         WidgetRefreshSetupWorker.enqueue(context, refreshImmediately = false)

@@ -78,6 +78,8 @@ class RefreshPolicyTest {
         assertTrue(shouldTearDownWidgetWork(0))
         assertFalse(shouldTearDownWidgetWork(1))
         assertFalse(shouldTearDownWidgetWork(3))
+        assertTrue(shouldClearWidgetStateAfterCancellation(0))
+        assertFalse(shouldClearWidgetStateAfterCancellation(1))
     }
 
     @Test

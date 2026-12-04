@@ -81,6 +81,9 @@ internal fun isRetryableHttpStatus(statusCode: Int): Boolean {
 
 internal fun shouldTearDownWidgetWork(placedWidgetCount: Int): Boolean = placedWidgetCount == 0
 
+internal fun shouldClearWidgetStateAfterCancellation(latestPlacedWidgetCount: Int): Boolean =
+    shouldTearDownWidgetWork(latestPlacedWidgetCount)
+
 internal fun shouldRetryTransientFailure(
     retryNeeded: Boolean,
     runAttemptCount: Int,

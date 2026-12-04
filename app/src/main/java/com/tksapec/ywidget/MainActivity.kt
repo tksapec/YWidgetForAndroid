@@ -83,6 +83,7 @@ class MainActivity : ComponentActivity() {
     private val preferences by lazy { WidgetPreferences(this) }
     private val settingsOperationMessage = mutableStateOf<String?>(null)
     private val settingsOperationMutex = Mutex()
+    private var latestCategoryOperationId = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,21 +122,29 @@ class MainActivity : ComponentActivity() {
                         is SettingsLoadState.Loaded -> SettingsScreen(
                         settings = state.settings,
                         operationMessageState = settingsOperationMessage,
-                        onCategoriesChanged = { categories, report ->
+                        onCategoriesChanged = { categories, operationId, report ->
+                            latestCategoryOperationId = maxOf(latestCategoryOperationId, operationId)
                             lifecycleScope.launch {
-                                settingsOperationMessage.value = "カテゴリ設定を保存しています…"
+                                if (operationId == latestCategoryOperationId) {
+                                    settingsOperationMessage.value = "カテゴリ設定を保存しています…"
+                                }
                                 try {
                                     settingsOperationMutex.withLock {
                                         preferences.updateSelectedCategories(categories)
                                     }
                                     report(true)
                                     val message = enqueueImmediateRefresh()
-                                    settingsOperationMessage.value = message ?: "カテゴリ設定を保存しました"
+                                    if (operationId == latestCategoryOperationId) {
+                                        settingsOperationMessage.value = message ?: "カテゴリ設定を保存しました"
+                                    }
                                 } catch (error: CancellationException) {
+                                    report(false)
                                     throw error
                                 } catch (_: Exception) {
                                     report(false)
-                                    settingsOperationMessage.value = "カテゴリ設定を保存できませんでした"
+                                    if (operationId == latestCategoryOperationId) {
+                                        settingsOperationMessage.value = "カテゴリ設定を保存できませんでした"
+                                    }
                                     android.util.Log.w("MainActivity", "Could not save categories")
                                 }
                             }
@@ -238,21 +247,31 @@ class MainActivity : ComponentActivity() {
                         },
                         onFixedLocationSaved = { query, report ->
                             lifecycleScope.launch {
+                                var settingsSaved = false
                                 try {
                                     if (!preferences.updateFixedLocationSettings(query)) {
-                                        report("固定地域を入力してください")
+                                        report(FixedLocationSaveResult(saved = false, scheduled = false, rendered = false, message = "固定地域を入力してください"))
                                         return@launch
                                     }
-                                    val enqueueMessage = enqueueImmediateRefresh()
-                                    report(when {
-                                        enqueueMessage == REFRESH_ENQUEUED_MESSAGE -> "固定地域を保存し、更新を予約しました。"
-                                        enqueueMessage == NO_WIDGETS_MESSAGE -> "固定地域を保存しました。ウィジェット未配置のため更新は予約していません。"
+                                    settingsSaved = true
+                                    val refreshOutcome = enqueueImmediateRefreshDetailed()
+                                    val message = when {
+                                        refreshOutcome.message == REFRESH_ENQUEUED_MESSAGE && refreshOutcome.rendered -> "固定地域を保存し、更新を予約しました。"
+                                        refreshOutcome.message == NO_WIDGETS_MESSAGE -> "固定地域を保存しました。ウィジェット未配置のため更新は予約していません。"
+                                        refreshOutcome.scheduled -> "固定地域を保存し、更新を予約しましたが、ウィジェット表示を更新できませんでした。"
                                         else -> "固定地域を保存しましたが、更新を予約できませんでした。通信状態を確認してください。"
-                                    })
+                                    }
+                                    report(FixedLocationSaveResult(saved = true, scheduled = refreshOutcome.scheduled, rendered = refreshOutcome.rendered, message = message))
                                 } catch (error: CancellationException) {
+                                    report(FixedLocationSaveResult(
+                                        saved = settingsSaved,
+                                        scheduled = false,
+                                        rendered = false,
+                                        message = if (settingsSaved) "固定地域は保存しましたが、更新予約処理が中断されました" else "固定地域の保存処理が中断されました",
+                                    ))
                                     throw error
                                 } catch (_: Exception) {
-                                    report("固定地域を保存できませんでした")
+                                    report(FixedLocationSaveResult(saved = false, scheduled = false, rendered = false, message = "固定地域を保存できませんでした"))
                                 }
                             }
                         },
@@ -307,23 +326,71 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun enqueueImmediateRefresh(): String? {
-        if (!hasPlacedWidgets()) return NO_WIDGETS_MESSAGE
+        return enqueueImmediateRefreshDetailed().message
+    }
+
+    private suspend fun enqueueImmediateRefreshDetailed(): ImmediateRefreshOutcome {
         try {
+            if (!hasPlacedWidgets()) {
+                return ImmediateRefreshOutcome(NO_WIDGETS_MESSAGE, scheduled = false, rendered = false)
+            }
             RefreshWorker.enqueueImmediateByUser(this)
             RainAlertWorker.enqueueImmediateIfConfigured(this)
-            safeUpdateAll(this)
-            return REFRESH_ENQUEUED_MESSAGE
+            return ImmediateRefreshOutcome(
+                message = REFRESH_ENQUEUED_MESSAGE,
+                scheduled = true,
+                rendered = safeUpdateAll(this),
+            )
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            safeUpdateAll(this)
-            return "更新を予約できませんでした。通信状態を確認して再度お試しください。"
+            return ImmediateRefreshOutcome(
+                message = "更新を予約できませんでした。通信状態を確認して再度お試しください。",
+                scheduled = false,
+                rendered = safeUpdateAll(this),
+            )
         }
     }
 }
 
 private const val REFRESH_ENQUEUED_MESSAGE = "更新を予約しました。通信可能時に実行されます。"
 private const val NO_WIDGETS_MESSAGE = "ウィジェットが配置されていません"
+
+private data class ImmediateRefreshOutcome(
+    val message: String,
+    val scheduled: Boolean,
+    val rendered: Boolean,
+)
+
+internal data class FixedLocationSaveResult(
+    val saved: Boolean,
+    val scheduled: Boolean,
+    val rendered: Boolean,
+    val message: String,
+)
+
+internal fun shouldApplyFixedLocationSaveResult(
+    operationId: Long,
+    latestOperationId: Long,
+    requestedQuery: String,
+    currentInput: String,
+): Boolean = operationId == latestOperationId && requestedQuery == currentInput
+
+internal fun shouldClearFixedLocationEditedFlag(
+    result: FixedLocationSaveResult,
+    operationId: Long,
+    latestOperationId: Long,
+    requestedQuery: String,
+    currentInput: String,
+): Boolean = result.saved && shouldApplyFixedLocationSaveResult(
+    operationId,
+    latestOperationId,
+    requestedQuery,
+    currentInput,
+)
+
+internal fun shouldRollbackCategoryFailure(operationId: Long, latestOperationId: Long): Boolean =
+    operationId == latestOperationId
 
 private sealed interface SettingsLoadState {
     data object Loading : SettingsLoadState
@@ -335,13 +402,13 @@ private sealed interface SettingsLoadState {
 private fun SettingsScreen(
     settings: WidgetSettings,
     operationMessageState: androidx.compose.runtime.MutableState<String?>,
-    onCategoriesChanged: (Set<NewsCategory>, (Boolean) -> Unit) -> Unit,
+    onCategoriesChanged: (Set<NewsCategory>, Long, (Boolean) -> Unit) -> Unit,
     onDisplayCountSelected: (Int) -> Unit,
     onDisplayStyleSelected: (DisplayStyle) -> Unit,
     onIntervalSelected: (Long, (String?) -> Unit) -> Unit,
     onWeatherLocationModeSelected: (WeatherLocationMode) -> Unit,
     onRainAlertEnabledChanged: (Boolean) -> Unit,
-    onFixedLocationSaved: (String, (String?) -> Unit) -> Unit,
+    onFixedLocationSaved: (String, (FixedLocationSaveResult) -> Unit) -> Unit,
     onLauncherAppSlotsChanged: (List<LauncherAppSlot>, (String?) -> Unit) -> Unit,
     onRefreshStateReset: () -> Unit,
     onRefreshNow: ((String?) -> Unit) -> Unit,
@@ -367,6 +434,7 @@ private fun SettingsScreen(
     }
     var fixedLocationInput by rememberSaveable { mutableStateOf(settings.fixedLocationQuery) }
     var fixedLocationEdited by rememberSaveable { mutableStateOf(false) }
+    var fixedLocationSaveOperation by rememberSaveable { mutableStateOf(0L) }
     androidx.compose.runtime.LaunchedEffect(settings.fixedLocationQuery) {
         if (!fixedLocationEdited) fixedLocationInput = settings.fixedLocationQuery
     }
@@ -541,10 +609,25 @@ private fun SettingsScreen(
             Button(
                 onClick = {
                     operationMessage = "固定地域を保存しています…"
-                    onFixedLocationSaved(fixedLocationInput) { message ->
-                        operationMessage = message
-                        if (message?.startsWith("固定地域を保存") == true) {
-                            fixedLocationEdited = false
+                    val requestId = ++fixedLocationSaveOperation
+                    val requestedQuery = fixedLocationInput
+                    onFixedLocationSaved(requestedQuery) { result ->
+                        if (shouldApplyFixedLocationSaveResult(
+                                operationId = requestId,
+                                latestOperationId = fixedLocationSaveOperation,
+                                requestedQuery = requestedQuery,
+                                currentInput = fixedLocationInput,
+                            )
+                        ) {
+                            operationMessage = result.message
+                            if (shouldClearFixedLocationEditedFlag(
+                                    result,
+                                    requestId,
+                                    fixedLocationSaveOperation,
+                                    requestedQuery,
+                                    fixedLocationInput,
+                                )
+                            ) fixedLocationEdited = false
                         }
                     }
                 },
@@ -674,9 +757,16 @@ private fun SettingRow(
 @Composable
 private fun CategorySelector(
     selected: Set<NewsCategory>,
-    onChanged: (Set<NewsCategory>, (Boolean) -> Unit) -> Unit,
+    onChanged: (Set<NewsCategory>, Long, (Boolean) -> Unit) -> Unit,
 ) {
-    var currentSelected by remember(selected) { mutableStateOf(selected) }
+    var currentSelected by remember { mutableStateOf(selected) }
+    var lastPersisted by remember { mutableStateOf(selected) }
+    var latestOperationId by rememberSaveable { mutableStateOf(0L) }
+    var pendingOperations by remember { mutableStateOf(0) }
+    androidx.compose.runtime.LaunchedEffect(selected) {
+        lastPersisted = selected
+        if (pendingOperations == 0) currentSelected = selected
+    }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         NewsCategory.entries.forEach { category ->
             val canChange = canToggleCategory(currentSelected, category)
@@ -693,8 +783,14 @@ private fun CategorySelector(
                             val next = updateCategorySelection(previous, category, checked)
                             if (next != previous) {
                                 currentSelected = next
-                                onChanged(next) { saved ->
-                                    if (!saved) currentSelected = selected
+                                val operationId = ++latestOperationId
+                                pendingOperations++
+                                onChanged(next, operationId) { saved ->
+                                    pendingOperations = (pendingOperations - 1).coerceAtLeast(0)
+                                    if (saved) lastPersisted = next
+                                    if (shouldRollbackCategoryFailure(operationId, latestOperationId) && !saved) {
+                                        currentSelected = lastPersisted
+                                    }
                                 }
                             }
                         },

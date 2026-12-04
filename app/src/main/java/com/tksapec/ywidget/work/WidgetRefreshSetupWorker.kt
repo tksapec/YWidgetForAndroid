@@ -12,6 +12,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.await
 import com.tksapec.ywidget.data.WidgetPreferences
+import com.tksapec.ywidget.data.shouldClearWidgetStateAfterCancellation
 import com.tksapec.ywidget.data.shouldTearDownWidgetWork
 import com.tksapec.ywidget.widget.safeUpdateAll
 import kotlinx.coroutines.CancellationException
@@ -27,6 +28,12 @@ class WidgetRefreshSetupWorker(
             if (shouldTearDownWidgetWork(placedWidgetCount)) {
                 RefreshWorker.cancelAll(context)
                 RainAlertWorker.cancelAndAwait(context)
+                // Placement broadcasts can arrive while WorkManager cancellation is awaited.
+                // Re-read the platform's live IDs before clearing shared state.
+                if (!shouldClearWidgetStateAfterCancellation(placedWidgetIds(context).size)) {
+                    reconcileForPlacedWidgets(context)
+                    return Result.success()
+                }
                 WidgetPreferences(context).clearRefreshState()
                 safeUpdateAll(context)
                 return Result.success()
@@ -35,17 +42,7 @@ class WidgetRefreshSetupWorker(
             // Broadcast inputs may have waited in the setup queue while a widget was re-added.
             // Current placement is authoritative; a stale disabled event must not clear its work.
 
-            val preferences = WidgetPreferences(context)
-            RefreshWorker.reconcileQueuedState(context, preferences)
-            RefreshWorker.schedulePeriodicFromSettings(context)
-            if (inputData.getBoolean(INPUT_REFRESH_IMMEDIATELY, false)) {
-                RefreshWorker.enqueueImmediateByUser(context)
-                RainAlertWorker.enqueueImmediateIfConfigured(context)
-            } else {
-                RainAlertWorker.scheduleFromSettings(context)
-                RefreshWorker.enqueueImmediateIfDueFromSettings(context)
-            }
-            safeUpdateAll(context)
+            reconcileForPlacedWidgets(context)
             Result.success()
         } catch (error: CancellationException) {
             throw error
@@ -54,6 +51,20 @@ class WidgetRefreshSetupWorker(
             safeUpdateAll(context)
             Result.retry()
         }
+    }
+
+    private suspend fun reconcileForPlacedWidgets(context: Context) {
+        val preferences = WidgetPreferences(context)
+        RefreshWorker.reconcileQueuedState(context, preferences)
+        RefreshWorker.schedulePeriodicFromSettings(context)
+        if (inputData.getBoolean(INPUT_REFRESH_IMMEDIATELY, false)) {
+            RefreshWorker.enqueueImmediateByUser(context)
+            RainAlertWorker.enqueueImmediateIfConfigured(context)
+        } else {
+            RainAlertWorker.scheduleFromSettings(context)
+            RefreshWorker.enqueueImmediateIfDueFromSettings(context)
+        }
+        safeUpdateAll(context)
     }
 
     companion object {
