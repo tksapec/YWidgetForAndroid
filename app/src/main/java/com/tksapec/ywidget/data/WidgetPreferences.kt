@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 30792)
-Total output lines: 2200
-
 package com.tksapec.ywidget.data
 
 import android.content.Context
@@ -942,7 +939,67 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 preferences[Keys.newsManagementStorageError] = true
                 return@edit
             }
-            if (!managementRead.writable || stateEncoded == null) preferences[Keys.newsManagementS…792 tokens truncated…ull null
+            if (!managementRead.writable || stateEncoded == null) preferences[Keys.newsManagementStorageError] = true
+            if (appWidgetId <= 0) {
+                preferences[Keys.newsManagementEnabled] = enabled
+                preferences[Keys.newsUnreadOnly] = unreadOnly
+                preferences[Keys.newsIncludeKeywords] = includeKeywords
+                preferences[Keys.newsExcludeKeywords] = excludeKeywords
+            } else {
+                val read = instanceRead ?: return@edit
+                val record = read.envelope.records.firstOrNull { it.appWidgetId == appWidgetId && it.enabled } ?: return@edit
+                val updated = record.copy(
+                    revision = nextWidgetConfigRevision(record.revision),
+                    newsManagementEnabledOverride = if (useCommon) null else enabled,
+                    newsUnreadOnlyOverride = if (useCommon) null else unreadOnly,
+                    newsIncludeKeywordsOverride = if (useCommon) null else includeKeywords,
+                    newsExcludeKeywordsOverride = if (useCommon) null else excludeKeywords,
+                )
+                val encoded = encodeWidgetInstanceConfig(read.envelope.copy(records = read.envelope.records.map {
+                    if (it.appWidgetId == appWidgetId) updated else it
+                }), json) ?: return@edit
+                preferences[Keys.widgetInstanceConfig] = encoded
+            }
+            if (stateEncoded != null) {
+                preferences[Keys.newsManagement] = stateEncoded
+                preferences.remove(Keys.newsManagementStorageError)
+            }
+            saved = true
+        }
+        return saved
+    }
+
+    suspend fun setManagedNewsState(url: String, readState: Boolean? = null, savedState: Boolean? = null): Boolean {
+        if (!isAllowedExternalUrl(url)) return false
+        var saved = false
+        dataStore.edit { preferences ->
+            val current = decodeNewsManagement(preferences[Keys.newsManagement], json)
+            if (!current.writable) {
+                preferences[Keys.newsManagementStorageError] = true
+                return@edit
+            }
+            val next = mutateManagedNews(current.envelope, url, readState, savedState) ?: return@edit
+            if (next.records.count { it.isSaved } > MAX_MANAGED_NEWS_RECORDS) return@edit
+            val encoded = encodeNewsManagement(next, json)
+            if (encoded == null) {
+                preferences[Keys.newsManagementStorageError] = true
+                return@edit
+            }
+            preferences[Keys.newsManagement] = encoded
+            preferences.remove(Keys.newsManagementStorageError)
+            saved = true
+        }
+        return saved
+    }
+
+    suspend fun encodeSettingsBackup(liveWidgetIds: IntArray): String? {
+        val stored = dataStore.data.first()
+        val common = decodeCommonSettings(stored)
+        val configRead = decodeWidgetInstanceConfig(stored[Keys.widgetInstanceConfig], json)
+        if (!configRead.writable) return null
+        val records = configRead.envelope.records.associateBy { it.appWidgetId }
+        val profiles = liveWidgetIds.distinct().filter { it > 0 }.mapNotNull { id ->
+            val record = records[id]?.takeIf { it.enabled } ?: return@mapNotNull null
             val config = record.toUserWidgetConfig()
             toSettingsBackupProfile(common.copy(
                 selectedCategories = config.selectedCategories,
