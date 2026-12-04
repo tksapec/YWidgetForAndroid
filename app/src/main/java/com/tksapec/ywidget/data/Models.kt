@@ -149,6 +149,15 @@ internal fun unresolvedNewsCategoriesAfterAttempt(
 internal fun canToggleCategory(selected: Set<NewsCategory>, category: NewsCategory): Boolean =
     category !in selected || selected.size > 1
 
+internal fun updateCategorySelection(
+    selected: Set<NewsCategory>,
+    category: NewsCategory,
+    checked: Boolean,
+): Set<NewsCategory> {
+    val updated = if (checked) selected + category else selected - category
+    return updated.ifEmpty { selected }
+}
+
 fun summarizeNewsFetchResults(results: List<Result<List<NewsItem>>>): NewsFetchSummary {
     val news = results
         .flatMap { it.getOrDefault(emptyList()) }
@@ -228,14 +237,16 @@ internal fun planRefreshRequests(
     val weatherConfigured = settings.weatherEnabled && settings.weatherLocationMode != WeatherLocationMode.Disabled
     val pendingCategories = settings.pendingNewsRetryCategories.intersect(settings.selectedCategories)
     val newsCategories = when {
-        retryAttempt -> pendingCategories
+        retryAttempt && pendingCategories.isNotEmpty() -> pendingCategories
+        retryAttempt && settings.newsRefreshing -> settings.selectedCategories
+        retryAttempt -> emptySet()
         !dueOnly -> settings.selectedCategories
         pendingCategories.isNotEmpty() -> pendingCategories
         settings.isNewsRefreshDue(nowMillis) -> settings.selectedCategories
         else -> emptySet()
     }
     val weather = weatherConfigured && when {
-        retryAttempt -> settings.pendingWeatherRetry
+        retryAttempt -> settings.pendingWeatherRetry || settings.weatherRefreshing
         !dueOnly -> true
         else -> settings.pendingWeatherRetry || settings.isWeatherRefreshDue(nowMillis)
     }
@@ -297,8 +308,12 @@ internal fun WidgetSettings.hasCompletedRefreshAfterCurrentStart(): Boolean {
 }
 
 internal fun WidgetSettings.needsRefreshStateCleanupAfterFinish(): Boolean {
-    return newsRefreshing || weatherRefreshing || refreshQueued || refreshStartedAtMillis != 0L
+    return newsRefreshing || weatherRefreshing || refreshStartedAtMillis != 0L ||
+        (refreshQueued && refreshQueuedAtMillis <= 0L)
 }
+
+internal fun WidgetSettings.hasInterruptedRefreshAttempt(): Boolean =
+    refreshStartedAtMillis > 0L && lastRefreshFinishedAtMillis < refreshStartedAtMillis
 
 internal fun WidgetSettings.hasFreshCachedCurrentLocation(now: Long): Boolean {
     return lastCurrentLatitude != null &&

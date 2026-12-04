@@ -35,6 +35,25 @@ class WidgetDisplayStateTest {
     }
 
     @Test
+    fun queuedRetryTakesPriorityOverPreviousStaleResult() {
+        val settings = WidgetSettings(
+            refreshQueued = true,
+            refreshQueuedAtMillis = 1_000L,
+            lastRefreshResult = com.tksapec.ywidget.data.RefreshResult.Stale,
+            pendingWeatherRetry = true,
+        )
+        assertEquals("再試行待ち", statusText(settings, now = 2_000L))
+        assertEquals("再試行", widgetFooterStatus(settings, now = 2_000L))
+    }
+
+    @Test
+    fun compactVerticalSpacingOnlyAppliesAtSmallWidgetHeights() {
+        assertTrue(shouldUseCompactVerticalSpacing(110f))
+        assertTrue(shouldUseCompactVerticalSpacing(120f))
+        assertFalse(shouldUseCompactVerticalSpacing(121f))
+    }
+
+    @Test
     fun queuedWorkRemainsQueuedWhileConstraintsDelayExecution() {
         val settings = WidgetSettings(refreshQueued = true)
 

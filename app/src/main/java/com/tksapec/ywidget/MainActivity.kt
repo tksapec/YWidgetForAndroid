@@ -62,6 +62,7 @@ import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
 import com.tksapec.ywidget.data.canToggleCategory
+import com.tksapec.ywidget.data.updateCategorySelection
 import com.tksapec.ywidget.widget.YWidgetReceiver
 import com.tksapec.ywidget.widget.safeUpdateAll
 import com.tksapec.ywidget.work.RainAlertWorker
@@ -72,19 +73,30 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
     private val preferences by lazy { WidgetPreferences(this) }
+    private val settingsOperationMessage = mutableStateOf<String?>(null)
+    private val settingsOperationMutex = Mutex()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (hasPlacedWidgets()) {
             lifecycleScope.launch {
-                RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
-                RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                try {
+                    RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
+                    RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    settingsOperationMessage.value = "バックグラウンド更新を予約できませんでした"
+                    android.util.Log.w("MainActivity", "Could not restore background schedules")
+                }
             }
         }
 
@@ -108,22 +120,60 @@ class MainActivity : ComponentActivity() {
                         )
                         is SettingsLoadState.Loaded -> SettingsScreen(
                         settings = state.settings,
-                        onCategoriesChanged = { categories ->
+                        operationMessageState = settingsOperationMessage,
+                        onCategoriesChanged = { categories, report ->
                             lifecycleScope.launch {
-                                preferences.updateSelectedCategories(categories)
-                                enqueueImmediateRefresh()
+                                settingsOperationMessage.value = "カテゴリ設定を保存しています…"
+                                try {
+                                    settingsOperationMutex.withLock {
+                                        preferences.updateSelectedCategories(categories)
+                                    }
+                                    report(true)
+                                    val message = enqueueImmediateRefresh()
+                                    settingsOperationMessage.value = message ?: "カテゴリ設定を保存しました"
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    report(false)
+                                    settingsOperationMessage.value = "カテゴリ設定を保存できませんでした"
+                                    android.util.Log.w("MainActivity", "Could not save categories")
+                                }
                             }
                         },
                         onDisplayCountSelected = { count ->
                             lifecycleScope.launch {
-                                preferences.updateDisplayCount(count)
-                                safeUpdateAll(this@MainActivity)
+                                settingsOperationMessage.value = "表示件数を保存しています…"
+                                try {
+                                    preferences.updateDisplayCount(count)
+                                    settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
+                                        "表示件数を保存しました"
+                                    } else {
+                                        "表示件数を保存しましたが、ウィジェット表示を更新できませんでした"
+                                    }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    settingsOperationMessage.value = "表示件数を保存できませんでした"
+                                    android.util.Log.w("MainActivity", "Could not save display count")
+                                }
                             }
                         },
                         onDisplayStyleSelected = { style ->
                             lifecycleScope.launch {
-                                preferences.updateDisplayStyle(style)
-                                safeUpdateAll(this@MainActivity)
+                                settingsOperationMessage.value = "表示スタイルを保存しています…"
+                                try {
+                                    preferences.updateDisplayStyle(style)
+                                    settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
+                                        "表示スタイルを保存しました"
+                                    } else {
+                                        "表示スタイルを保存しましたが、ウィジェット表示を更新できませんでした"
+                                    }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    settingsOperationMessage.value = "表示スタイルを保存できませんでした"
+                                    android.util.Log.w("MainActivity", "Could not save display style")
+                                }
                             }
                         },
                         onIntervalSelected = { minutes, report ->
@@ -145,31 +195,54 @@ class MainActivity : ComponentActivity() {
                         },
                         onWeatherLocationModeSelected = { mode ->
                             lifecycleScope.launch {
-                                preferences.updateWeatherLocationMode(mode)
-                                if (mode == WeatherLocationMode.Disabled) {
-                                    RainAlertWorker.scheduleFromSettings(this@MainActivity)
-                                    safeUpdateAll(this@MainActivity)
-                                } else {
-                                    enqueueImmediateRefresh()
+                                settingsOperationMessage.value = "天気地域設定を保存しています…"
+                                try {
+                                    preferences.updateWeatherLocationMode(mode)
+                                    settingsOperationMessage.value = if (mode == WeatherLocationMode.Disabled) {
+                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                                        if (safeUpdateAll(this@MainActivity)) "天気表示を無効にしました"
+                                        else "設定を保存しましたが、ウィジェット表示を更新できませんでした"
+                                    } else {
+                                        enqueueImmediateRefresh() ?: "天気地域設定を保存しました"
+                                    }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    settingsOperationMessage.value = "天気地域設定を保存または予約できませんでした"
+                                    android.util.Log.w("MainActivity", "Could not apply weather location mode")
                                 }
                             }
                         },
                         onRainAlertEnabledChanged = { enabled ->
                             lifecycleScope.launch {
-                                preferences.updateRainAlertEnabled(enabled)
-                                if (enabled) {
-                                    RainAlertWorker.enqueueImmediateIfConfigured(this@MainActivity)
-                                } else {
-                                    RainAlertWorker.cancelAndAwait(this@MainActivity)
+                                settingsOperationMessage.value = "雨予報設定を保存しています…"
+                                try {
+                                    preferences.updateRainAlertEnabled(enabled)
+                                    if (enabled) {
+                                        RainAlertWorker.enqueueImmediateIfConfigured(this@MainActivity)
+                                    } else {
+                                        RainAlertWorker.cancelAndAwait(this@MainActivity)
+                                    }
+                                    settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
+                                        if (enabled) "雨予報を有効にしました" else "雨予報を無効にしました"
+                                    } else {
+                                        "設定を保存しましたが、ウィジェット表示を更新できませんでした"
+                                    }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    settingsOperationMessage.value = "雨予報設定を保存または予約できませんでした"
+                                    android.util.Log.w("MainActivity", "Could not apply rain alert setting")
                                 }
-                                safeUpdateAll(this@MainActivity)
                             }
                         },
                         onFixedLocationSaved = { query, report ->
                             lifecycleScope.launch {
                                 try {
-                                    preferences.updateFixedLocationQuery(query)
-                                    preferences.updateWeatherLocationMode(WeatherLocationMode.Fixed)
+                                    if (!preferences.updateFixedLocationSettings(query)) {
+                                        report("固定地域を入力してください")
+                                        return@launch
+                                    }
                                     val enqueueMessage = enqueueImmediateRefresh()
                                     report(when {
                                         enqueueMessage == REFRESH_ENQUEUED_MESSAGE -> "固定地域を保存し、更新を予約しました。"
@@ -202,12 +275,29 @@ class MainActivity : ComponentActivity() {
                         },
                         onRefreshStateReset = {
                             lifecycleScope.launch {
-                                preferences.clearRefreshState()
-                                safeUpdateAll(this@MainActivity)
+                                settingsOperationMessage.value = "更新状態をリセットしています…"
+                                try {
+                                    preferences.clearRefreshState()
+                                    settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
+                                        "更新状態をリセットしました"
+                                    } else {
+                                        "状態をリセットしましたが、ウィジェット表示を更新できませんでした"
+                                    }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    settingsOperationMessage.value = "更新状態をリセットできませんでした"
+                                    android.util.Log.w("MainActivity", "Could not clear refresh state")
+                                }
                             }
                         },
                         onRefreshNow = { report ->
-                            lifecycleScope.launch { report(enqueueImmediateRefresh()) }
+                            lifecycleScope.launch {
+                                settingsOperationMessage.value = "更新を予約しています…"
+                                val message = enqueueImmediateRefresh()
+                                settingsOperationMessage.value = message
+                                report(message)
+                            }
                         },
                     )
                     }
@@ -244,7 +334,8 @@ private sealed interface SettingsLoadState {
 @Composable
 private fun SettingsScreen(
     settings: WidgetSettings,
-    onCategoriesChanged: (Set<NewsCategory>) -> Unit,
+    operationMessageState: androidx.compose.runtime.MutableState<String?>,
+    onCategoriesChanged: (Set<NewsCategory>, (Boolean) -> Unit) -> Unit,
     onDisplayCountSelected: (Int) -> Unit,
     onDisplayStyleSelected: (DisplayStyle) -> Unit,
     onIntervalSelected: (Long, (String?) -> Unit) -> Unit,
@@ -279,7 +370,7 @@ private fun SettingsScreen(
     androidx.compose.runtime.LaunchedEffect(settings.fixedLocationQuery) {
         if (!fixedLocationEdited) fixedLocationInput = settings.fixedLocationQuery
     }
-    var operationMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    var operationMessage by operationMessageState
     var locationGranted by rememberSaveable {
         mutableStateOf(context.hasLocationPermission())
     }
@@ -449,9 +540,13 @@ private fun SettingsScreen(
             )
             Button(
                 onClick = {
-                    fixedLocationEdited = false
                     operationMessage = "固定地域を保存しています…"
-                    onFixedLocationSaved(fixedLocationInput) { operationMessage = it }
+                    onFixedLocationSaved(fixedLocationInput) { message ->
+                        operationMessage = message
+                        if (message?.startsWith("固定地域を保存") == true) {
+                            fixedLocationEdited = false
+                        }
+                    }
                 },
                 enabled = fixedLocationInput.isNotBlank(),
             ) {
@@ -579,28 +674,35 @@ private fun SettingRow(
 @Composable
 private fun CategorySelector(
     selected: Set<NewsCategory>,
-    onChanged: (Set<NewsCategory>) -> Unit,
+    onChanged: (Set<NewsCategory>, (Boolean) -> Unit) -> Unit,
 ) {
+    var currentSelected by remember(selected) { mutableStateOf(selected) }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         NewsCategory.entries.forEach { category ->
-            val canChange = canToggleCategory(selected, category)
+            val canChange = canToggleCategory(currentSelected, category)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
                     .toggleable(
-                        value = category in selected,
+                        value = category in currentSelected,
                         enabled = canChange,
                         role = Role.Checkbox,
                         onValueChange = { checked ->
-                            val next = if (checked) selected + category else selected - category
-                            if (next.isNotEmpty()) onChanged(next)
+                            val previous = currentSelected
+                            val next = updateCategorySelection(previous, category, checked)
+                            if (next != previous) {
+                                currentSelected = next
+                                onChanged(next) { saved ->
+                                    if (!saved) currentSelected = selected
+                                }
+                            }
                         },
                     ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Checkbox(
-                    checked = category in selected,
+                    checked = category in currentSelected,
                     onCheckedChange = null,
                     enabled = canChange,
                 )

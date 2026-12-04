@@ -247,6 +247,53 @@ class WidgetPreferencesTest {
     }
 
     @Test
+    fun newUserRefreshClearsPreviousRetryTargetsWithItsNewGeneration() = withPreferences { preferences ->
+        val firstGeneration = preferences.updateRefreshQueued(true)
+        preferences.saveRefreshRetryTargets(setOf(NewsCategory.World), weather = true, expectedGeneration = firstGeneration)
+
+        val nextGeneration = preferences.updateRefreshQueued(true, clearPreviousRetryTargets = true)
+        val settings = preferences.currentSettings()
+        assertTrue(nextGeneration > firstGeneration)
+        assertTrue(settings.pendingNewsRetryCategories.isEmpty())
+        assertFalse(settings.pendingWeatherRetry)
+    }
+
+    @Test
+    fun serviceResultAndItsRetryTargetsAreCommittedTogether() = withPreferences { preferences ->
+        val generation = preferences.updateRefreshQueued(true)
+        preferences.saveRefreshRetryTargets(setOf(NewsCategory.Top), weather = true, expectedGeneration = generation)
+        preferences.markRefreshRunning(generation, startedAtMillis = 1_000L, newsRequested = true, weatherRequested = true)
+
+        preferences.saveNews(
+            news = listOf(NewsItem("ok", "https://example.test/ok", NewsCategory.Top.name)),
+            updatedAtMillis = 2_000L,
+            replaceCategories = setOf(NewsCategory.Top),
+            expectedGeneration = generation,
+            retryNewsCategories = emptySet(),
+            unresolvedNewsCategories = emptySet(),
+        )
+        var settings = preferences.currentSettings()
+        assertFalse(settings.newsRefreshing)
+        assertTrue(settings.pendingWeatherRetry)
+        assertTrue(settings.pendingNewsRetryCategories.isEmpty())
+
+        preferences.saveWeatherError("temporary", expectedGeneration = generation, retryWeather = true)
+        settings = preferences.currentSettings()
+        assertFalse(settings.weatherRefreshing)
+        assertTrue(settings.pendingWeatherRetry)
+    }
+
+    @Test
+    fun fixedLocationSettingsSaveQueryAndModeAtomically() = withPreferences { preferences ->
+        assertFalse(preferences.updateFixedLocationSettings("  "))
+        assertTrue(preferences.updateFixedLocationSettings("  東京都新宿区  "))
+        val settings = preferences.currentSettings()
+        assertEquals("東京都新宿区", settings.fixedLocationQuery)
+        assertEquals(WeatherLocationMode.Fixed, settings.weatherLocationMode)
+        assertTrue(settings.weatherEnabled)
+    }
+
+    @Test
     fun refreshStartFlagsOnlyTheRequestedServices() = withPreferences { preferences ->
         val generation = preferences.updateRefreshQueued(true)
 

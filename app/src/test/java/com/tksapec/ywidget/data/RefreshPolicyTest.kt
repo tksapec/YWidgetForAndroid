@@ -191,6 +191,76 @@ class RefreshPolicyTest {
     }
 
     @Test
+    fun rapidCategoryChangesMergeAgainstTheOptimisticSelection() {
+        val first = updateCategorySelection(setOf(NewsCategory.Top), NewsCategory.World, checked = true)
+        val second = updateCategorySelection(first, NewsCategory.Sports, checked = true)
+        assertEquals(setOf(NewsCategory.Top, NewsCategory.World, NewsCategory.Sports), second)
+        assertEquals(
+            setOf(NewsCategory.World, NewsCategory.Sports),
+            updateCategorySelection(second, NewsCategory.Top, checked = false),
+        )
+    }
+
+    @Test
+    fun interruptedWorkerFallsBackToUnfinishedServicesWhenTargetsWereNotPersisted() {
+        val settings = WidgetSettings(
+            selectedCategories = setOf(NewsCategory.Top, NewsCategory.World),
+            newsRefreshing = true,
+            weatherEnabled = true,
+            weatherLocationMode = WeatherLocationMode.Fixed,
+            weatherRefreshing = true,
+        )
+        assertEquals(
+            RefreshRequestPlan(news = true, weather = true, newsCategories = settings.selectedCategories),
+            planRefreshRequests(settings, 10_000L, dueOnly = false, retryAttempt = true),
+        )
+    }
+
+    @Test
+    fun interruptedWorkerDoesNotRepeatAlreadyCompletedServices() {
+        val settings = WidgetSettings(
+            selectedCategories = setOf(NewsCategory.Top, NewsCategory.World),
+            weatherEnabled = true,
+            weatherLocationMode = WeatherLocationMode.Fixed,
+            pendingNewsRetryCategories = setOf(NewsCategory.World),
+            weatherRefreshing = true,
+        )
+        assertEquals(
+            RefreshRequestPlan(news = true, weather = true, newsCategories = setOf(NewsCategory.World)),
+            planRefreshRequests(settings, 10_000L, dueOnly = false, retryAttempt = true),
+        )
+    }
+
+    @Test
+    fun retryQueueIsNotMistakenForRefreshStateThatNeedsCleanup() {
+        assertEquals(
+            false,
+            WidgetSettings(refreshQueued = true, refreshQueuedAtMillis = 1_000L)
+                .needsRefreshStateCleanupAfterFinish(),
+        )
+        assertEquals(
+            true,
+            WidgetSettings(refreshQueued = true, refreshQueuedAtMillis = 0L)
+                .needsRefreshStateCleanupAfterFinish(),
+        )
+    }
+
+    @Test
+    fun interruptedAttemptRequiresUnfinishedStartTimestamp() {
+        assertEquals(
+            true,
+            WidgetSettings(refreshStartedAtMillis = 2_000L, lastRefreshFinishedAtMillis = 1_000L)
+                .hasInterruptedRefreshAttempt(),
+        )
+        assertEquals(
+            false,
+            WidgetSettings(refreshStartedAtMillis = 2_000L, lastRefreshFinishedAtMillis = 3_000L)
+                .hasInterruptedRefreshAttempt(),
+        )
+        assertEquals(false, WidgetSettings().hasInterruptedRefreshAttempt())
+    }
+
+    @Test
     fun retryTargetsRoundTripAndUnknownCategoriesAreIgnored() {
         val expected = RefreshRetryTargets(
             setOf(NewsCategory.Top, NewsCategory.World),

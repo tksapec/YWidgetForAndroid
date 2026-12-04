@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.LocalContext
+import androidx.glance.LocalSize
 import androidx.glance.action.ActionParameters
 import androidx.glance.action.actionParametersOf
 import androidx.glance.action.clickable
@@ -158,6 +159,7 @@ internal const val WIDGET_UPDATE_ERROR_MESSAGE = "ウィジェット更新失敗
 @Composable
 private fun YWidgetContent(settings: WidgetSettings) {
     val style = settings.displayStyle
+    val compactVerticalSpacing = shouldUseCompactVerticalSpacing(LocalSize.current.height.value)
     val now = System.currentTimeMillis()
     val rainDisplay = rainAlertDisplay(settings, now)
     Column(
@@ -165,17 +167,20 @@ private fun YWidgetContent(settings: WidgetSettings) {
             .fillMaxSize()
             .background(ColorProvider(Color(0xFF151515)))
             .cornerRadius(16.dp)
-            .padding(horizontal = 12.dp, vertical = (8 + style.verticalPaddingDp).dp),
+            .padding(
+                horizontal = 12.dp,
+                vertical = if (compactVerticalSpacing) 2.dp else (8 + style.verticalPaddingDp).dp,
+            ),
     ) {
         Header(settings, now)
-        Spacer(GlanceModifier.height(4.dp))
+        Spacer(GlanceModifier.height(if (compactVerticalSpacing) 1.dp else 4.dp))
         Divider()
         if (rainDisplay != null) {
-            Spacer(GlanceModifier.height(4.dp))
-            RainAlertBar(rainDisplay)
-            Spacer(GlanceModifier.height(4.dp))
+            Spacer(GlanceModifier.height(if (compactVerticalSpacing) 1.dp else 4.dp))
+            RainAlertBar(rainDisplay, compactVerticalSpacing)
+            Spacer(GlanceModifier.height(if (compactVerticalSpacing) 1.dp else 4.dp))
         } else {
-            Spacer(GlanceModifier.height(2.dp))
+            Spacer(GlanceModifier.height(if (compactVerticalSpacing) 1.dp else 2.dp))
         }
         NewsList(
             settings = settings,
@@ -384,7 +389,7 @@ internal fun rainAlertUsesDarkForeground(level: RainAlertLevel, isHeavy: Boolean
     !isHeavy && (level == RainAlertLevel.Soon || level == RainAlertLevel.Watch)
 
 @Composable
-private fun RainAlertBar(display: RainAlertDisplay) {
+private fun RainAlertBar(display: RainAlertDisplay, compactVerticalSpacing: Boolean) {
     val background = when {
         display.isHeavy -> Color(0xFFC62828)
         display.level == RainAlertLevel.Raining -> Color(0xFFC62828)
@@ -403,7 +408,7 @@ private fun RainAlertBar(display: RainAlertDisplay) {
             .fillMaxWidth()
             .background(ColorProvider(background))
             .cornerRadius(7.dp)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = if (compactVerticalSpacing) 2.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -530,7 +535,11 @@ private fun ColumnScope.NewsList(settings: WidgetSettings, now: Long) {
                 text = "\u30FB${item.title}",
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .padding(vertical = settings.displayStyle.verticalPaddingDp.dp)
+                    .padding(vertical = if (shouldUseCompactVerticalSpacing(LocalSize.current.height.value)) {
+                        0.dp
+                    } else {
+                        settings.displayStyle.verticalPaddingDp.dp
+                    })
                     .clickable(openUrlAction(item.url)),
                 style = TextStyle(
                     color = ColorProvider(Color(0xFFF2F2F2)),
@@ -570,8 +579,6 @@ private fun openLauncherAppAction(packageName: String) = actionRunCallback<OpenL
 )
 
 internal fun statusText(settings: WidgetSettings, now: Long): String {
-    if (settings.hasStaleRefreshState(now)) return "\u524D\u56DE\u66F4\u65B0\u304C\u4E2D\u65AD\u3055\u308C\u307E\u3057\u305F"
-    if (settings.lastRefreshResult == RefreshResult.Stale) return "\u524D\u56DE\u66F4\u65B0\u304C\u4E2D\u65AD\u3055\u308C\u307E\u3057\u305F"
     if (settings.refreshQueued) {
         return if (settings.pendingNewsRetryCategories.isNotEmpty() || settings.pendingWeatherRetry) {
             "\u518D\u8A66\u884C\u5F85\u3061"
@@ -579,6 +586,8 @@ internal fun statusText(settings: WidgetSettings, now: Long): String {
             "\u66F4\u65B0\u4E88\u7D04\u4E2D..."
         }
     }
+    if (settings.hasStaleRefreshState(now)) return "\u524D\u56DE\u66F4\u65B0\u304C\u4E2D\u65AD\u3055\u308C\u307E\u3057\u305F"
+    if (settings.lastRefreshResult == RefreshResult.Stale) return "\u524D\u56DE\u66F4\u65B0\u304C\u4E2D\u65AD\u3055\u308C\u307E\u3057\u305F"
     if (settings.isNewsRefreshingActive(now) || settings.isWeatherRefreshingActive(now)) {
         return if (settings.lastRefreshFinishedAtMillis > 0L) {
             "\u66F4\u65B0\u4E2D / \u6700\u7D42: ${formatUpdatedAt(settings.lastRefreshFinishedAtMillis)}"
@@ -628,10 +637,10 @@ internal fun emptyNewsText(settings: WidgetSettings, now: Long): String {
 }
 
 internal fun widgetFooterStatus(settings: WidgetSettings, now: Long): String {
-    if (settings.hasStaleRefreshState(now) || settings.lastRefreshResult == RefreshResult.Stale) return "中断"
     if (settings.refreshQueued) {
         return if (settings.pendingNewsRetryCategories.isNotEmpty() || settings.pendingWeatherRetry) "再試行" else "予約中"
     }
+    if (settings.hasStaleRefreshState(now) || settings.lastRefreshResult == RefreshResult.Stale) return "中断"
     if (settings.isNewsRefreshingActive(now) || settings.isWeatherRefreshingActive(now)) return "更新中"
     return when (settings.lastRefreshResult) {
         RefreshResult.Success -> "完了 ${formatUpdatedAt(settings.lastRefreshFinishedAtMillis)}"
@@ -814,3 +823,5 @@ private fun Context.tryStartActivity(intent: Intent?): Boolean {
         false
     }
 }
+
+internal fun shouldUseCompactVerticalSpacing(heightDp: Float): Boolean = heightDp <= 120f

@@ -38,6 +38,7 @@ import com.tksapec.ywidget.data.WidgetSettings
 import com.tksapec.ywidget.data.classifyNewsRefresh
 import com.tksapec.ywidget.data.freshLocationTimestampOrNull
 import com.tksapec.ywidget.data.hasFreshCachedCurrentLocation
+import com.tksapec.ywidget.data.hasInterruptedRefreshAttempt
 import com.tksapec.ywidget.data.hasStaleRefreshState
 import com.tksapec.ywidget.data.isRefreshDue
 import com.tksapec.ywidget.data.isOrphanedQueuedRefresh
@@ -89,7 +90,15 @@ class RefreshWorker(
             retryAttempt = runAttemptCount > 0,
         )
         if (!requestPlan.hasRequests) {
-            preferences.clearRefreshQueuedIfGeneration(expectedGeneration)
+            if (runAttemptCount > 0 && initialSettings.hasInterruptedRefreshAttempt()) {
+                preferences.finishRefreshIfGeneration(
+                    expectedGeneration = expectedGeneration,
+                    result = RefreshResult.Stale,
+                    message = "前回更新が中断されました",
+                )
+            } else {
+                preferences.clearRefreshQueuedIfGeneration(expectedGeneration)
+            }
             return Result.success()
         }
 
@@ -112,7 +121,7 @@ class RefreshWorker(
         var finalRefreshMessage = "更新失敗"
 
         try {
-            ownsRefreshState = prepareRefreshWork(
+            prepareRefreshWork(
                 markRunning = {
                     preferences.markRefreshRunning(
                         expectedGeneration = expectedGeneration,
@@ -120,6 +129,7 @@ class RefreshWorker(
                         weatherRequested = requestPlan.weather,
                     )
                 },
+                onOwnershipAcquired = { ownsRefreshState = true },
                 enqueueCleanup = {
                     RefreshStateCleanupWorker.enqueue(applicationContext, expectedGeneration)
                 },
@@ -181,6 +191,10 @@ class RefreshWorker(
                                 newsSummary.failedCategoryCount > 0 || unresolvedNewsRetryRemainder
                             },
                             expectedGeneration = expectedGeneration,
+                            retryNewsCategories = retryNewsCategories.takeIf {
+                                shouldRetryTransientFailure(it.isNotEmpty(), runAttemptCount)
+                            }.orEmpty(),
+                            unresolvedNewsCategories = unresolvedNewsFailureCategories,
                         )
                         if (saved) {
                             logRefreshState("after saveNews", preferences)
@@ -190,13 +204,24 @@ class RefreshWorker(
                                 failedServiceCount++
                             }
                         } else {
-                            preferences.saveNewsError("ニュースデータを保存できません", expectedGeneration)
+                            preferences.saveNewsError(
+                                message = "ニュースデータを保存できません",
+                                expectedGeneration = expectedGeneration,
+                                retryNewsCategories = retryNewsCategories.takeIf {
+                                    shouldRetryTransientFailure(it.isNotEmpty(), runAttemptCount)
+                                }.orEmpty(),
+                                unresolvedNewsCategories = unresolvedNewsFailureCategories,
+                            )
                             failedServiceCount++
                         }
                     } else {
                         preferences.saveNewsError(
                             message = "\u30CB\u30E5\u30FC\u30B9\u53D6\u5F97\u5931\u6557",
                             expectedGeneration = expectedGeneration,
+                            retryNewsCategories = retryNewsCategories.takeIf {
+                                shouldRetryTransientFailure(it.isNotEmpty(), runAttemptCount)
+                            }.orEmpty(),
+                            unresolvedNewsCategories = unresolvedNewsFailureCategories,
                         )
                         logRefreshState("after saveNewsError", preferences)
                         safeUpdateAll(applicationContext)
@@ -225,6 +250,7 @@ class RefreshWorker(
                                 locationLabel = target.label,
                                 updatedAtMillis = System.currentTimeMillis(),
                                 expectedGeneration = expectedGeneration,
+                                retryWeather = false,
                             )
                             logRefreshState("after saveWeather", preferences)
                             safeUpdateAll(applicationContext)
@@ -234,8 +260,10 @@ class RefreshWorker(
                             throw error
                         } catch (error: Exception) {
                             preferences.saveWeatherError(
-                                userFacingWeatherErrorMessage(error),
-                                expectedGeneration,
+                                message = userFacingWeatherErrorMessage(error),
+                                expectedGeneration = expectedGeneration,
+                                retryWeather = isTransientFailure(error) &&
+                                    shouldRetryTransientFailure(true, runAttemptCount),
                             )
                             logRefreshState("after saveWeatherError", preferences)
                             safeUpdateAll(applicationContext)
@@ -247,8 +275,10 @@ class RefreshWorker(
                         throw error
                     } catch (error: Exception) {
                         preferences.saveWeatherError(
-                            userFacingWeatherErrorMessage(error),
-                            expectedGeneration,
+                            message = userFacingWeatherErrorMessage(error),
+                            expectedGeneration = expectedGeneration,
+                            retryWeather = isTransientFailure(error) &&
+                                shouldRetryTransientFailure(true, runAttemptCount),
                         )
                         logRefreshState("after saveWeatherTargetError", preferences)
                         safeUpdateAll(applicationContext)
@@ -292,6 +322,27 @@ class RefreshWorker(
         } catch (error: CancellationException) {
             finalRefreshResult = RefreshResult.Cancelled
             finalRefreshMessage = "更新が中断されました"
+            withContext(NonCancellable) {
+                runCatching {
+                    val interrupted = preferences.currentSettings()
+                    preferences.saveRefreshRetryTargets(
+                        newsCategories = when {
+                            interrupted.newsRefreshing && requestPlan.news -> requestPlan.newsCategories
+                            else -> interrupted.pendingNewsRetryCategories
+                        },
+                        weather = if (interrupted.weatherRefreshing && requestPlan.weather) {
+                            true
+                        } else {
+                            interrupted.pendingWeatherRetry
+                        },
+                        expectedGeneration = expectedGeneration,
+                        unresolvedNewsCategories = interrupted.pendingNewsFailureCategories +
+                            if (interrupted.newsRefreshing && requestPlan.news) requestPlan.newsCategories else emptySet(),
+                    )
+                }.onFailure { persistError ->
+                    Log.w("RefreshWorker", "Could not preserve interrupted refresh targets (${persistError.javaClass.simpleName})")
+                }
+            }
             throw error
         } catch (error: Exception) {
             Log.e("RefreshWorker", "Refresh failed (${error.javaClass.simpleName})")
@@ -582,7 +633,7 @@ class RefreshWorker(
         suspend fun enqueueImmediateByUser(context: Context) {
             enqueueCoordinator.runSerialized {
                 val preferences = WidgetPreferences(context)
-                val refreshGeneration = preferences.updateRefreshQueued(true)
+                val refreshGeneration = preferences.updateRefreshQueued(true, clearPreviousRetryTargets = true)
                 try {
                     enqueueImmediate(context, userEnqueuePolicy(), refreshGeneration)
                 } catch (error: CancellationException) {
@@ -715,11 +766,13 @@ internal fun shouldRequestExpeditedWork(sdkInt: Int): Boolean =
 
 internal suspend fun prepareRefreshWork(
     markRunning: suspend () -> Boolean,
+    onOwnershipAcquired: () -> Unit = {},
     enqueueCleanup: () -> Unit,
     shouldUpdateWidget: suspend () -> Boolean,
     updateWidget: suspend () -> Unit,
 ): Boolean {
     if (!markRunning()) return false
+    onOwnershipAcquired()
     enqueueCleanup()
     if (shouldUpdateWidget()) updateWidget()
     return true

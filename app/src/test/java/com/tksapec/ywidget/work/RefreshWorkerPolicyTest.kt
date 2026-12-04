@@ -47,6 +47,23 @@ class RefreshWorkerPolicyTest {
     }
 
     @Test
+    fun refreshOwnershipIsRecordedBeforeCleanupEnqueueCanFail() = runBlocking {
+        val calls = mutableListOf<String>()
+        try {
+            prepareRefreshWork(
+                markRunning = { true },
+                onOwnershipAcquired = { calls += "owned" },
+                enqueueCleanup = { error("enqueue failed") },
+                shouldUpdateWidget = { false },
+                updateWidget = {},
+            )
+        } catch (_: IllegalStateException) {
+            calls += "failed"
+        }
+        assertEquals(listOf("owned", "failed"), calls)
+    }
+
+    @Test
     fun refreshWorkStartStopsWhenGenerationOwnershipWasLost() = runBlocking {
         val calls = mutableListOf<String>()
 

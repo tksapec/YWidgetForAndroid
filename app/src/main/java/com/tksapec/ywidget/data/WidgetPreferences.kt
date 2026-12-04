@@ -203,6 +203,8 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         requestedCategories: Set<NewsCategory>? = null,
         warningMessage: String? = null,
         expectedGeneration: Long? = null,
+        retryNewsCategories: Set<NewsCategory>? = null,
+        unresolvedNewsCategories: Set<NewsCategory>? = null,
     ): Boolean {
         val cache = preparePersistedNewsCache(news, json) ?: return false
         var saved = false
@@ -237,16 +239,31 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             } else {
                 it[Keys.lastNewsError] = safeStoredNewsError(warningMessage)!!
             }
+            updateRefreshRetryTargets(
+                preferences = it,
+                newsCategories = retryNewsCategories,
+                unresolvedNewsCategories = unresolvedNewsCategories,
+            )
             saved = true
         }
         return saved
     }
 
-    suspend fun saveNewsError(message: String, expectedGeneration: Long? = null) {
+    suspend fun saveNewsError(
+        message: String,
+        expectedGeneration: Long? = null,
+        retryNewsCategories: Set<NewsCategory>? = null,
+        unresolvedNewsCategories: Set<NewsCategory>? = null,
+    ) {
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
             it[Keys.lastNewsError] = safeStoredNewsError(message)!!
             it[Keys.newsRefreshing] = false
+            updateRefreshRetryTargets(
+                preferences = it,
+                newsCategories = retryNewsCategories,
+                unresolvedNewsCategories = unresolvedNewsCategories,
+            )
         }
     }
 
@@ -258,7 +275,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         }
     }
 
-    suspend fun updateRefreshQueued(queued: Boolean): Long {
+    suspend fun updateRefreshQueued(queued: Boolean, clearPreviousRetryTargets: Boolean = false): Long {
         var generation = 0L
         dataStore.edit {
             generation = it[Keys.refreshGeneration] ?: 0L
@@ -266,6 +283,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             if (queued) {
                 generation = nextGeneration(generation)
                 it[Keys.refreshGeneration] = generation
+                if (clearPreviousRetryTargets) it.remove(Keys.refreshRetryTargets)
                 it[Keys.newsRefreshing] = false
                 it[Keys.weatherRefreshing] = false
                 it[Keys.refreshStartedAtMillis] = 0L
@@ -275,6 +293,29 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             }
         }
         return generation
+    }
+
+    suspend fun updateFixedLocationSettings(query: String): Boolean {
+        val normalized = query.trim()
+        if (normalized.isBlank()) return false
+        dataStore.edit {
+            val queryChanged = it[Keys.fixedLocationQuery].orEmpty() != normalized
+            val modeChanged = it[Keys.weatherLocationMode] != WeatherLocationMode.Fixed.name
+            it[Keys.fixedLocationQuery] = normalized
+            it[Keys.weatherLocationMode] = WeatherLocationMode.Fixed.name
+            it[Keys.weatherEnabled] = true
+            if (queryChanged) {
+                it.remove(Keys.fixedLatitude)
+                it.remove(Keys.fixedLongitude)
+            }
+            if (queryChanged || modeChanged) {
+                invalidateRefreshGeneration(it)
+                invalidateRainAlertGeneration(it)
+                clearWeatherCache(it)
+                clearRainAlertCache(it)
+            }
+        }
+        return true
     }
 
     suspend fun clearRefreshQueuedIfGeneration(expectedGeneration: Long): Boolean {
@@ -308,6 +349,24 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             saved = true
         }
         return saved
+    }
+
+    private fun updateRefreshRetryTargets(
+        preferences: androidx.datastore.preferences.core.MutablePreferences,
+        newsCategories: Set<NewsCategory>? = null,
+        weather: Boolean? = null,
+        unresolvedNewsCategories: Set<NewsCategory>? = null,
+    ) {
+        if (newsCategories == null && weather == null && unresolvedNewsCategories == null) return
+        val current = decodeRefreshRetryTargets(preferences[Keys.refreshRetryTargets])
+        val updated = current.copy(
+            newsCategories = newsCategories ?: current.newsCategories,
+            weather = weather ?: current.weather,
+            unresolvedNewsCategories = unresolvedNewsCategories ?: current.unresolvedNewsCategories,
+        )
+        val encoded = encodeRefreshRetryTargets(updated)
+        if (encoded == null) preferences.remove(Keys.refreshRetryTargets)
+        else preferences[Keys.refreshRetryTargets] = encoded
     }
 
     suspend fun markRefreshRunning(
@@ -431,6 +490,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         locationLabel: String?,
         updatedAtMillis: Long,
         expectedGeneration: Long? = null,
+        retryWeather: Boolean? = null,
     ) {
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
@@ -444,14 +504,20 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             it[Keys.weatherUpdatedAtMillis] = updatedAtMillis
             it[Keys.weatherRefreshing] = false
             it.remove(Keys.lastWeatherError)
+            updateRefreshRetryTargets(preferences = it, weather = retryWeather)
         }
     }
 
-    suspend fun saveWeatherError(message: String, expectedGeneration: Long? = null) {
+    suspend fun saveWeatherError(
+        message: String,
+        expectedGeneration: Long? = null,
+        retryWeather: Boolean? = null,
+    ) {
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
             it[Keys.lastWeatherError] = safeStoredWeatherError(message)!!
             it[Keys.weatherRefreshing] = false
+            updateRefreshRetryTargets(preferences = it, weather = retryWeather)
         }
     }
 
