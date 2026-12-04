@@ -30,11 +30,14 @@ class WidgetRefreshSetupWorker(
                 RainAlertWorker.cancelAndAwait(context)
                 // Placement broadcasts can arrive while WorkManager cancellation is awaited.
                 // Re-read the platform's live IDs before clearing shared state.
-                if (!shouldClearWidgetStateAfterCancellation(placedWidgetIds(context).size)) {
+                val remainingWidgetIds = placedWidgetIds(context)
+                if (!shouldClearWidgetStateAfterCancellation(remainingWidgetIds.size)) {
                     reconcileForPlacedWidgets(context)
                     return Result.success()
                 }
-                WidgetPreferences(context).clearRefreshState()
+                val preferences = WidgetPreferences(context)
+                preferences.pruneWidgetInstanceConfigs(remainingWidgetIds)
+                preferences.clearRefreshState()
                 safeUpdateAll(context)
                 return Result.success()
             }
@@ -55,6 +58,7 @@ class WidgetRefreshSetupWorker(
 
     private suspend fun reconcileForPlacedWidgets(context: Context) {
         val preferences = WidgetPreferences(context)
+        preferences.pruneWidgetInstanceConfigs(placedWidgetIds(context))
         RefreshWorker.reconcileQueuedState(context, preferences)
         RefreshWorker.schedulePeriodicFromSettings(context)
         if (inputData.getBoolean(INPUT_REFRESH_IMMEDIATELY, false)) {

@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.UUID
 
 val Context.widgetDataStore by preferencesDataStore(name = "widget_settings")
 
@@ -26,7 +27,9 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         encodeDefaults = true
     }
 
-    val settingsFlow: Flow<WidgetSettings> = dataStore.data.map { preferences ->
+    val settingsFlow: Flow<WidgetSettings> = dataStore.data.map(::decodeCommonSettings)
+
+    private fun decodeCommonSettings(preferences: Preferences): WidgetSettings {
         val category = NewsCategory.fromName(preferences[Keys.category] ?: NewsCategory.Top.name)
         val selectedCategories = decodeCategories(
             preferences[Keys.selectedCategories],
@@ -40,7 +43,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             legacyAppsJson = preferences[Keys.launcherAppsJson],
         )
 
-        WidgetSettings(
+        return WidgetSettings(
             category = category,
             selectedCategories = selectedCategories,
             displayCount = (preferences[Keys.displayCount] ?: 4).coerceIn(3, 8),
@@ -93,7 +96,244 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         ).sanitizePersistedValues()
     }
 
+    fun settingsFlowForWidget(appWidgetId: Int): Flow<WidgetSettings> = dataStore.data.map { preferences ->
+        val common = decodeCommonSettings(preferences)
+        val instanceRead = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
+        val record = instanceRead.envelope.records.firstOrNull { it.appWidgetId == appWidgetId }
+        val personalized = record?.enabled == true
+        val userConfig = record?.toUserWidgetConfig()?.takeIf { personalized }
+        val selectedCategories = userConfig?.selectedCategories ?: common.selectedCategories
+        val rawCategoryCache = preferences[Keys.newsCategoryCache]
+        val categoryCache = decodeNewsCategoryCache(
+            raw = rawCategoryCache,
+            legacyNews = common.news,
+            json = json,
+        )
+        val scopedNews = projectNewsForCategories(
+            categories = selectedCategories,
+            envelope = categoryCache.envelope,
+            legacyNews = common.news,
+            includeUncategorizedLegacy = !personalized,
+        )
+        val selectedRecords = categoryCache.envelope.records.filter { it.categoryName in selectedCategories.map { category -> category.name } }
+        val hasCategoryScopedData = !rawCategoryCache.isNullOrBlank() || categoryCache.envelope.records.isNotEmpty()
+        val categoryUpdatedAt = selectedRecords.map { it.successAtMillis }.filter { it > 0L }.minOrNull()
+        val categoryError = selectedRecords.firstNotNullOfOrNull { it.lastError }
+        common.copy(
+            category = selectedCategories.firstOrNull() ?: NewsCategory.Top,
+            selectedCategories = selectedCategories,
+            displayCount = userConfig?.displayCount ?: common.displayCount,
+            displayStyle = userConfig?.displayStyle ?: common.displayStyle,
+            launcherAppSlots = userConfig?.launcherAppSlots ?: common.launcherAppSlots,
+            news = scopedNews,
+            newsUpdatedAtMillis = categoryUpdatedAt ?: if (personalized || hasCategoryScopedData) 0L else common.newsUpdatedAtMillis,
+            lastNewsError = categoryError ?: if (personalized || hasCategoryScopedData) null else common.lastNewsError,
+            personalizationEnabled = personalized,
+            widgetInstanceId = appWidgetId.takeIf { it > 0 },
+            widgetInstanceIncarnation = record?.incarnation,
+            widgetConfigRevision = record?.revision ?: 0L,
+        )
+    }
+
     suspend fun currentSettings(): WidgetSettings = settingsFlow.first()
+
+    suspend fun currentSettingsForWidget(appWidgetId: Int): WidgetSettings =
+        settingsFlowForWidget(appWidgetId).first()
+
+    suspend fun currentNewsCategoryCache(): NewsCategoryCacheRead {
+        val preferences = dataStore.data.first()
+        val common = decodeCommonSettings(preferences)
+        return decodeNewsCategoryCache(preferences[Keys.newsCategoryCache], common.news, json)
+    }
+
+    suspend fun saveNewsCategoryResults(
+        updates: List<NewsCategoryFetchUpdate>,
+        expectedGeneration: Long,
+    ): Boolean {
+        var saved = false
+        dataStore.edit { preferences ->
+            if (!generationMatches(preferences, expectedGeneration)) return@edit
+            val common = decodeCommonSettings(preferences)
+            val read = decodeNewsCategoryCache(preferences[Keys.newsCategoryCache], common.news, json)
+            if (!read.writable) return@edit
+            val byName = read.envelope.records.associateBy { it.categoryName }.toMutableMap()
+            updates.forEach { update ->
+                val name = update.category.name
+                val previous = byName[name]
+                val incoming = update.items?.let(::sanitizeNewsItems)
+                byName[name] = NewsCategoryCacheRecord(
+                    categoryName = name,
+                    items = incoming?.takeIf { it.isNotEmpty() }?.map { it.copy(sourceCategoryName = name) }
+                        ?: previous?.items.orEmpty(),
+                    successAtMillis = if (incoming?.isNotEmpty() == true) update.updatedAtMillis else previous?.successAtMillis ?: 0L,
+                    lastError = if (incoming?.isNotEmpty() == true) null else NEWS_CATEGORY_ERROR_MESSAGE,
+                    retryPending = update.retryPending,
+                    unresolvedFailure = update.unresolvedFailure,
+                )
+            }
+            val envelope = boundNewsCategoryCache(NewsCategoryCacheEnvelope(records = byName.values.toList()))
+            val encoded = encodeNewsCategoryCache(envelope, json) ?: return@edit
+            val projection = (envelope.records.flatMap { it.items } + common.news.filter { it.sourceCategoryName == null })
+                .distinctBy { it.url }
+            val legacy = preparePersistedNewsCache(projection, json) ?: return@edit
+            preferences[Keys.newsCategoryCache] = encoded
+            preferences[Keys.newsJson] = legacy.encodedJson
+            val newest = envelope.records.maxOfOrNull { it.successAtMillis } ?: 0L
+            preferences[Keys.newsUpdatedAtMillis] = newest
+            preferences[Keys.newsRefreshing] = false
+            val hasError = envelope.records.any { it.lastError != null }
+            if (hasError) preferences[Keys.lastNewsError] = NEWS_CATEGORY_ERROR_MESSAGE
+            else preferences.remove(Keys.lastNewsError)
+            val retries = envelope.records.filter { it.retryPending }.mapNotNullTo(mutableSetOf()) { NewsCategory.fromName(it.categoryName) }
+            val unresolved = envelope.records.filter { it.unresolvedFailure }.mapNotNullTo(mutableSetOf()) { NewsCategory.fromName(it.categoryName) }
+            updateRefreshRetryTargets(preferences, newsCategories = retries, unresolvedNewsCategories = unresolved)
+            saved = true
+        }
+        return saved
+    }
+
+    suspend fun widgetNewsProfiles(appWidgetIds: IntArray): List<WidgetNewsProfile> {
+        if (appWidgetIds.isEmpty()) return emptyList()
+        val preferences = dataStore.data.first()
+        val common = decodeCommonSettings(preferences)
+        val records = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json).envelope.records.associateBy { it.appWidgetId }
+        return appWidgetIds.distinct().filter { it > 0 }.map { id ->
+            val record = records[id]
+            if (record?.enabled == true) {
+                WidgetNewsProfile(id, personalized = true, categories = record.toUserWidgetConfig().selectedCategories)
+            } else {
+                WidgetNewsProfile(id, personalized = false, categories = common.selectedCategories)
+            }
+        }
+    }
+
+    suspend fun pruneWidgetInstanceConfigs(liveAppWidgetIds: IntArray) {
+        val live = liveAppWidgetIds.filter { it > 0 }.toSet()
+        dataStore.edit { preferences ->
+            val read = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
+            if (!read.writable) return@edit
+            val retained = read.envelope.records.filter { it.appWidgetId in live }
+            if (retained.size == read.envelope.records.size) return@edit
+            val encoded = encodeWidgetInstanceConfig(read.envelope.copy(records = retained), json) ?: return@edit
+            preferences[Keys.widgetInstanceConfig] = encoded
+        }
+    }
+
+    suspend fun setWidgetPersonalizationEnabled(
+        appWidgetId: Int,
+        enabled: Boolean,
+        expectedIncarnation: String? = null,
+        expectedRevision: Long? = null,
+    ): WidgetConfigMutationResult {
+        if (appWidgetId <= 0) return WidgetConfigMutationResult.InvalidWidgetId
+        var result: WidgetConfigMutationResult = WidgetConfigMutationResult.InvalidOrUnknownStore
+        dataStore.edit { preferences ->
+            val read = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
+            if (!read.writable) return@edit
+            val existing = read.envelope.records.firstOrNull { it.appWidgetId == appWidgetId }
+            val updated = if (existing == null) {
+                if (!enabled) return@edit
+                if (read.envelope.records.size >= MAX_WIDGET_INSTANCE_RECORDS) {
+                    result = WidgetConfigMutationResult.CapacityExceeded
+                    return@edit
+                }
+                val common = commonUserWidgetConfig(preferences)
+                WidgetInstanceConfigRecord(
+                    appWidgetId = appWidgetId,
+                    incarnation = UUID.randomUUID().toString(),
+                    revision = 1L,
+                    enabled = true,
+                    selectedCategories = orderedNewsCategories(common.selectedCategories).map { it.name },
+                    displayCount = common.displayCount,
+                    displayStyle = common.displayStyle.name,
+                    launcherAppSlots = common.launcherAppSlots,
+                )
+            } else {
+                if (expectedIncarnation != null && existing.incarnation != expectedIncarnation) {
+                    result = WidgetConfigMutationResult.RevisionConflict
+                    return@edit
+                }
+                if (expectedRevision != null && existing.revision != expectedRevision) {
+                    result = WidgetConfigMutationResult.RevisionConflict
+                    return@edit
+                }
+                if (existing.enabled == enabled) {
+                    result = WidgetConfigMutationResult.Saved(existing)
+                    return@edit
+                }
+                existing.copy(enabled = enabled, revision = nextWidgetConfigRevision(existing.revision))
+            }
+            val envelope = read.envelope.copy(records = (read.envelope.records.filterNot { it.appWidgetId == appWidgetId } + updated).sortedBy { it.appWidgetId })
+            val encoded = encodeWidgetInstanceConfig(envelope, json)
+            if (encoded == null) {
+                result = WidgetConfigMutationResult.CapacityExceeded
+                return@edit
+            }
+            preferences[Keys.widgetInstanceConfig] = encoded
+            result = WidgetConfigMutationResult.Saved(updated)
+        }
+        return result
+    }
+
+    suspend fun updateInstanceUserWidgetConfig(
+        appWidgetId: Int,
+        expectedIncarnation: String,
+        expectedRevision: Long,
+        config: UserWidgetConfig,
+    ): WidgetConfigMutationResult {
+        if (appWidgetId <= 0) return WidgetConfigMutationResult.InvalidWidgetId
+        if (!isValidUserWidgetConfig(config)) return WidgetConfigMutationResult.InvalidOrUnknownStore
+        var result: WidgetConfigMutationResult = WidgetConfigMutationResult.InvalidOrUnknownStore
+        dataStore.edit { preferences ->
+            val read = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
+            if (!read.writable) return@edit
+            val current = read.envelope.records.firstOrNull { it.appWidgetId == appWidgetId }
+                ?: run { result = WidgetConfigMutationResult.MissingRecord; return@edit }
+            if (!current.enabled) {
+                result = WidgetConfigMutationResult.NotPersonalized
+                return@edit
+            }
+            if (current.incarnation != expectedIncarnation || current.revision != expectedRevision) {
+                result = WidgetConfigMutationResult.RevisionConflict
+                return@edit
+            }
+            val updated = current.copy(
+                revision = nextWidgetConfigRevision(current.revision),
+                selectedCategories = orderedNewsCategories(config.selectedCategories).map { it.name },
+                displayCount = config.displayCount,
+                displayStyle = config.displayStyle.name,
+                launcherAppSlots = normalizeLauncherAppSlots(config.launcherAppSlots),
+            )
+            val envelope = read.envelope.copy(records = read.envelope.records.map { if (it.appWidgetId == appWidgetId) updated else it })
+            val encoded = encodeWidgetInstanceConfig(envelope, json)
+            if (encoded == null) {
+                result = WidgetConfigMutationResult.CapacityExceeded
+                return@edit
+            }
+            preferences[Keys.widgetInstanceConfig] = encoded
+            result = WidgetConfigMutationResult.Saved(updated)
+        }
+        return result
+    }
+
+    suspend fun updateCommonUserWidgetConfig(config: UserWidgetConfig) {
+        require(isValidUserWidgetConfig(config))
+        val encodedLauncherSlots = preparePersistedLauncherSlots(config.launcherAppSlots, json) ?: error("Invalid launcher slots")
+        val encodedCategories = orderedNewsCategories(config.selectedCategories).joinToString(",") { it.name }
+        dataStore.edit { preferences ->
+            val categoriesChanged = preferences[Keys.selectedCategories] != encodedCategories
+            preferences[Keys.selectedCategories] = encodedCategories
+            preferences[Keys.category] = orderedNewsCategories(config.selectedCategories).first().name
+            preferences[Keys.displayCount] = config.displayCount
+            preferences[Keys.displayStyle] = config.displayStyle.name
+            preferences[Keys.launcherAppSlotsJson] = encodedLauncherSlots
+            preferences.remove(Keys.launcherAppsJson)
+            if (categoriesChanged) {
+                invalidateRefreshGeneration(preferences)
+                clearNewsCache(preferences)
+            }
+        }
+    }
 
     suspend fun updateCategory(category: NewsCategory) {
         dataStore.edit { it[Keys.category] = category.name }
@@ -625,6 +865,11 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         return orderedCategories(categories).ifEmpty { listOf(fallback) }.toSet()
     }
 
+    private fun commonUserWidgetConfig(preferences: Preferences): UserWidgetConfig {
+        val common = decodeCommonSettings(preferences)
+        return UserWidgetConfig(common.selectedCategories, common.displayCount, common.displayStyle, common.launcherAppSlots)
+    }
+
     private fun orderedCategories(categories: Set<NewsCategory>): List<NewsCategory> {
         return NewsCategory.entries.filter { it in categories }
     }
@@ -785,5 +1030,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         val lastCurrentLocationAtMillis = longPreferencesKey("last_current_location_at_millis")
         val launcherAppSlotsJson = stringPreferencesKey("launcher_app_slots_json")
         val launcherAppsJson = stringPreferencesKey("launcher_apps_json")
+        val widgetInstanceConfig = stringPreferencesKey("widget_instance_config_json")
+        val newsCategoryCache = stringPreferencesKey("news_category_cache_json")
     }
 }

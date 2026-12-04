@@ -57,6 +57,10 @@ data class WidgetSettings(
     val lastCurrentLocationLabel: String? = null,
     val lastCurrentLocationAtMillis: Long = 0L,
     val launcherAppSlots: List<LauncherAppSlot> = emptyLauncherAppSlots(),
+    val personalizationEnabled: Boolean = false,
+    val widgetInstanceId: Int? = null,
+    val widgetInstanceIncarnation: String? = null,
+    val widgetConfigRevision: Long = 0L,
 )
 
 enum class RefreshResult(val label: String) {

@@ -3,6 +3,8 @@ package com.tksapec.ywidget.work
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.pm.PackageManager
 import android.location.Address
 import android.location.Geocoder
@@ -35,6 +37,9 @@ import com.tksapec.ywidget.data.RefreshResult
 import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
+import com.tksapec.ywidget.data.NewsCategoryFetchUpdate
+import com.tksapec.ywidget.data.planSharedNewsCategories
+import com.tksapec.ywidget.widget.YWidgetReceiver
 import com.tksapec.ywidget.data.classifyNewsRefresh
 import com.tksapec.ywidget.data.freshLocationTimestampOrNull
 import com.tksapec.ywidget.data.hasFreshCachedCurrentLocation
@@ -83,11 +88,29 @@ class RefreshWorker(
             currentGeneration = currentGeneration,
         ) ?: return Result.success()
         val refreshDueOnly = inputData.getBoolean(REFRESH_DUE_ONLY_INPUT_KEY, false)
-        val requestPlan = planRefreshRequests(
+        val baseRequestPlan = planRefreshRequests(
             initialSettings,
             System.currentTimeMillis(),
             dueOnly = refreshDueOnly,
             retryAttempt = runAttemptCount > 0,
+        )
+        val targetWidgetId = inputData.getInt(TARGET_WIDGET_ID_INPUT_KEY, INVALID_WIDGET_ID)
+        val profiles = applicationContext.widgetNewsProfiles()
+            .let { all -> if (targetWidgetId > 0) all.filter { it.appWidgetId == targetWidgetId } else all }
+        val categoryCache = preferences.currentNewsCategoryCache()
+        val sharedCategories = planSharedNewsCategories(
+            profiles = profiles,
+            cache = categoryCache.envelope,
+            legacyRetryCategories = initialSettings.pendingNewsRetryCategories,
+            nowMillis = System.currentTimeMillis(),
+            intervalMinutes = initialSettings.updateIntervalMinutes,
+            dueOnly = refreshDueOnly,
+            retryAttempt = runAttemptCount > 0,
+            interruptedLegacyRefresh = initialSettings.newsRefreshing,
+        )
+        val requestPlan = baseRequestPlan.copy(
+            news = sharedCategories.isNotEmpty(),
+            newsCategories = sharedCategories,
         )
         if (!requestPlan.hasRequests) {
             if (runAttemptCount > 0 && initialSettings.hasInterruptedRefreshAttempt()) {
@@ -180,27 +203,23 @@ class RefreshWorker(
                     unresolvedNewsRetryRemainder = unresolvedNewsFailureCategories.isNotEmpty() &&
                         newsSummary.failedCategoryCount == 0
 
-                    if (newsSummary.hasNews) {
-                        val refreshedCategories = succeededCategories
-                        val saved = preferences.saveNews(
-                            news = newsSummary.news,
-                            updatedAtMillis = System.currentTimeMillis(),
-                            replaceCategories = refreshedCategories,
-                            requestedCategories = settings.selectedCategories,
-                            warningMessage = PARTIAL_NEWS_ERROR_MESSAGE.takeIf {
-                                newsSummary.failedCategoryCount > 0 || unresolvedNewsRetryRemainder
-                            },
-                            expectedGeneration = expectedGeneration,
-                            retryNewsCategories = retryNewsCategories.takeIf {
-                                shouldRetryTransientFailure(it.isNotEmpty(), runAttemptCount)
-                            }.orEmpty(),
-                            unresolvedNewsCategories = unresolvedNewsFailureCategories,
-                        )
+                    if (newsSummary.hasNews || categoryPairs.isNotEmpty()) {
+                        val updateByCategory = categoryPairs.map { (category, outcome) ->
+                            val articles = outcome.getOrNull()?.takeIf { it.isNotEmpty() }
+                            NewsCategoryFetchUpdate(
+                                category = category,
+                                items = articles,
+                                updatedAtMillis = System.currentTimeMillis(),
+                                retryPending = category in retryNewsCategories && shouldRetryTransientFailure(true, runAttemptCount),
+                                unresolvedFailure = category in unresolvedNewsFailureCategories,
+                            )
+                        }
+                        val saved = preferences.saveNewsCategoryResults(updateByCategory, expectedGeneration)
                         if (saved) {
                             logRefreshState("after saveNews", preferences)
                             safeUpdateAll(applicationContext)
-                            successfulServiceCount++
-                            if (newsOutcome.result == RefreshResult.PartialSuccess) {
+                            if (newsSummary.hasNews) successfulServiceCount++
+                            if (!newsSummary.hasNews || newsOutcome.result == RefreshResult.PartialSuccess) {
                                 failedServiceCount++
                             }
                         } else {
@@ -628,6 +647,8 @@ class RefreshWorker(
         private const val NEWS_TOTAL_TIMEOUT_MILLIS = 20_000L
         private const val INVALID_GENERATION = -1L
         private const val REFRESH_DUE_ONLY_INPUT_KEY = "refresh_due_only"
+        private const val TARGET_WIDGET_ID_INPUT_KEY = "target_widget_id"
+        private const val INVALID_WIDGET_ID = -1
         private val enqueueCoordinator = RefreshEnqueueCoordinator()
 
         suspend fun enqueueImmediateByUser(context: Context) {
@@ -645,6 +666,21 @@ class RefreshWorker(
             }
         }
 
+        suspend fun enqueueImmediateForWidget(context: Context, appWidgetId: Int) {
+            enqueueCoordinator.runSerialized {
+                val preferences = WidgetPreferences(context)
+                val refreshGeneration = preferences.updateRefreshQueued(true, clearPreviousRetryTargets = true)
+                try {
+                    enqueueImmediate(context, userEnqueuePolicy(), refreshGeneration, targetWidgetId = appWidgetId)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    preferences.clearRefreshQueuedIfGeneration(refreshGeneration)
+                    throw error
+                }
+            }
+        }
+
         internal fun userEnqueuePolicy(): ExistingWorkPolicy = ExistingWorkPolicy.REPLACE
 
         private suspend fun enqueueImmediate(
@@ -652,12 +688,14 @@ class RefreshWorker(
             existingWorkPolicy: ExistingWorkPolicy,
             refreshGeneration: Long,
             dueOnly: Boolean = false,
+            targetWidgetId: Int = INVALID_WIDGET_ID,
         ) {
             val request = OneTimeWorkRequestBuilder<RefreshWorker>()
                 .setInputData(
                     workDataOf(
                         REFRESH_GENERATION_INPUT_KEY to refreshGeneration,
                         REFRESH_DUE_ONLY_INPUT_KEY to dueOnly,
+                        TARGET_WIDGET_ID_INPUT_KEY to targetWidgetId,
                     ),
                 )
                 .setConstraints(networkConstraints())
@@ -760,6 +798,10 @@ class RefreshWorker(
         }
     }
 }
+
+private suspend fun Context.widgetNewsProfiles() = WidgetPreferences(this).widgetNewsProfiles(
+    AppWidgetManager.getInstance(this).getAppWidgetIds(ComponentName(this, YWidgetReceiver::class.java)),
+)
 
 internal fun shouldRequestExpeditedWork(sdkInt: Int): Boolean =
     sdkInt >= android.os.Build.VERSION_CODES.S

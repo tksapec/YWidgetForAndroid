@@ -12,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -39,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -61,6 +63,7 @@ import com.tksapec.ywidget.data.NewsCategory
 import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
+import com.tksapec.ywidget.data.UserWidgetConfig
 import com.tksapec.ywidget.data.canToggleCategory
 import com.tksapec.ywidget.data.updateCategorySelection
 import com.tksapec.ywidget.widget.YWidgetReceiver
@@ -85,6 +88,26 @@ class MainActivity : ComponentActivity() {
     private val settingsOperationMutex = Mutex()
     private var latestCategoryOperationId = 0L
 
+    private suspend fun saveInstanceConfig(id: Int, transform: (UserWidgetConfig) -> UserWidgetConfig) {
+        settingsOperationMutex.withLock {
+            val current = preferences.currentSettingsForWidget(id)
+            val incarnation = current.widgetInstanceIncarnation ?: error("個別設定が有効ではありません")
+            val config = UserWidgetConfig(
+                selectedCategories = current.selectedCategories,
+                displayCount = current.displayCount,
+                displayStyle = current.displayStyle,
+                launcherAppSlots = current.launcherAppSlots,
+            )
+            val result = preferences.updateInstanceUserWidgetConfig(
+                id,
+                incarnation,
+                current.widgetConfigRevision,
+                transform(config),
+            )
+            check(result is com.tksapec.ywidget.data.WidgetConfigMutationResult.Saved) { "個別設定が更新中に変更されました" }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (hasPlacedWidgets()) {
@@ -102,7 +125,27 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val settingsState by preferences.settingsFlow
+            val activityLifecycle = LocalLifecycleOwner.current
+            var widgetListRefreshKey by remember { mutableIntStateOf(0) }
+            DisposableEffect(activityLifecycle) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) widgetListRefreshKey++
+                }
+                activityLifecycle.lifecycle.addObserver(observer)
+                onDispose { activityLifecycle.lifecycle.removeObserver(observer) }
+            }
+            val widgetIds by produceState(initialValue = intArrayOf(), this, widgetListRefreshKey) {
+                value = AppWidgetManager.getInstance(this@MainActivity)
+                    .getAppWidgetIds(ComponentName(this@MainActivity, YWidgetReceiver::class.java))
+            }
+            var selectedWidgetId by rememberSaveable { mutableIntStateOf(0) }
+            androidx.compose.runtime.LaunchedEffect(widgetListRefreshKey, widgetIds) {
+                if (widgetListRefreshKey > 0 && selectedWidgetId > 0 && selectedWidgetId !in widgetIds) selectedWidgetId = 0
+            }
+            val selectedSettingsFlow = remember(selectedWidgetId) {
+                if (selectedWidgetId > 0) preferences.settingsFlowForWidget(selectedWidgetId) else preferences.settingsFlow
+            }
+            val settingsState by selectedSettingsFlow
                 .map<WidgetSettings, SettingsLoadState> { SettingsLoadState.Loaded(it) }
                 .catch { emit(SettingsLoadState.Failed) }
                 .collectAsStateWithLifecycle(initialValue = SettingsLoadState.Loading)
@@ -121,39 +164,79 @@ class MainActivity : ComponentActivity() {
                         )
                         is SettingsLoadState.Loaded -> SettingsScreen(
                         settings = state.settings,
+                        widgetIds = widgetIds,
+                        selectedWidgetId = selectedWidgetId,
+                        onSelectedWidgetId = { selectedWidgetId = it },
+                        onPersonalizationChanged = { enabled ->
+                            val id = selectedWidgetId
+                            lifecycleScope.launch {
+                                val result = settingsOperationMutex.withLock {
+                                    val current = preferences.currentSettingsForWidget(id)
+                                    preferences.setWidgetPersonalizationEnabled(
+                                        appWidgetId = id,
+                                        enabled = enabled,
+                                        expectedIncarnation = current.widgetInstanceIncarnation,
+                                        expectedRevision = current.widgetConfigRevision.takeIf { current.widgetInstanceIncarnation != null },
+                                    )
+                                }
+                                if (result is com.tksapec.ywidget.data.WidgetConfigMutationResult.Saved) {
+                                    settingsOperationMessage.value = if (enabled) "このウィジェットの個別設定を有効にしました" else "共通設定に戻しました。個別設定は保存されています"
+                                    safeUpdateAll(this@MainActivity)
+                                    if (enabled) {
+                                        try {
+                                            RefreshWorker.enqueueImmediateForWidget(this@MainActivity, id)
+                                        } catch (error: CancellationException) {
+                                            throw error
+                                        } catch (_: Exception) {
+                                            settingsOperationMessage.value = "個別設定は保存しましたが、ニュース更新を予約できませんでした"
+                                        }
+                                    }
+                                } else settingsOperationMessage.value = "個別設定を保存できませんでした"
+                            }
+                        },
                         operationMessageState = settingsOperationMessage,
                         onCategoriesChanged = { categories, operationId, report ->
+                            val targetWidgetId = selectedWidgetId
                             latestCategoryOperationId = maxOf(latestCategoryOperationId, operationId)
                             lifecycleScope.launch {
                                 if (operationId == latestCategoryOperationId) {
                                     settingsOperationMessage.value = "カテゴリ設定を保存しています…"
                                 }
                                 try {
-                                    settingsOperationMutex.withLock {
-                                        preferences.updateSelectedCategories(categories)
-                                    }
-                                    report(true)
-                                    val message = enqueueImmediateRefresh()
-                                    if (operationId == latestCategoryOperationId) {
-                                        settingsOperationMessage.value = message ?: "カテゴリ設定を保存しました"
-                                    }
+                                    if (targetWidgetId > 0) saveInstanceConfig(targetWidgetId) { it.copy(selectedCategories = categories) }
+                                    else settingsOperationMutex.withLock { preferences.updateSelectedCategories(categories) }
                                 } catch (error: CancellationException) {
                                     report(false)
                                     throw error
                                 } catch (_: Exception) {
                                     report(false)
-                                    if (operationId == latestCategoryOperationId) {
-                                        settingsOperationMessage.value = "カテゴリ設定を保存できませんでした"
-                                    }
+                                    if (operationId == latestCategoryOperationId) settingsOperationMessage.value = "カテゴリ設定を保存できませんでした"
                                     android.util.Log.w("MainActivity", "Could not save categories")
+                                    return@launch
                                 }
+                                report(true)
+                                val message = try {
+                                    if (targetWidgetId > 0) {
+                                        RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
+                                        null
+                                    } else enqueueImmediateRefresh()
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    "カテゴリ設定を保存しましたが、更新を予約できませんでした"
+                                }
+                                    if (operationId == latestCategoryOperationId) {
+                                        settingsOperationMessage.value = message ?: "カテゴリ設定を保存しました"
+                                    }
                             }
                         },
                         onDisplayCountSelected = { count ->
+                            val targetWidgetId = selectedWidgetId
                             lifecycleScope.launch {
                                 settingsOperationMessage.value = "表示件数を保存しています…"
                                 try {
-                                    preferences.updateDisplayCount(count)
+                                    if (targetWidgetId > 0) saveInstanceConfig(targetWidgetId) { it.copy(displayCount = count) }
+                                    else preferences.updateDisplayCount(count)
                                     settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
                                         "表示件数を保存しました"
                                     } else {
@@ -168,10 +251,12 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onDisplayStyleSelected = { style ->
+                            val targetWidgetId = selectedWidgetId
                             lifecycleScope.launch {
                                 settingsOperationMessage.value = "表示スタイルを保存しています…"
                                 try {
-                                    preferences.updateDisplayStyle(style)
+                                    if (targetWidgetId > 0) saveInstanceConfig(targetWidgetId) { it.copy(displayStyle = style) }
+                                    else preferences.updateDisplayStyle(style)
                                     settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
                                         "表示スタイルを保存しました"
                                     } else {
@@ -276,9 +361,13 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onLauncherAppSlotsChanged = { slots, report ->
+                            val targetWidgetId = selectedWidgetId
                             lifecycleScope.launch {
                                 try {
-                                    if (!preferences.updateLauncherAppSlots(slots)) {
+                                    if (targetWidgetId > 0) {
+                                        saveInstanceConfig(targetWidgetId) { it.copy(launcherAppSlots = slots) }
+                                        if (!safeUpdateAll(this@MainActivity)) report("設定を保存しましたが、ウィジェット表示を更新できませんでした") else report(null)
+                                    } else if (!preferences.updateLauncherAppSlots(slots)) {
                                         report("ランチャー設定を保存できませんでした")
                                     } else if (!safeUpdateAll(this@MainActivity)) {
                                         report("設定を保存しましたが、ウィジェット表示を更新できませんでした")
@@ -310,10 +399,21 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
+
                         onRefreshNow = { report ->
+                            val targetWidgetId = selectedWidgetId
                             lifecycleScope.launch {
                                 settingsOperationMessage.value = "更新を予約しています…"
-                                val message = enqueueImmediateRefresh()
+                                val message = try {
+                                    if (targetWidgetId > 0) {
+                                        RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
+                                        "このウィジェットのニュース更新を予約しました"
+                                    } else enqueueImmediateRefresh()
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    "ニュース更新を予約できませんでした"
+                                }
                                 settingsOperationMessage.value = message
                                 report(message)
                             }
@@ -330,26 +430,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun enqueueImmediateRefreshDetailed(): ImmediateRefreshOutcome {
+        val placedWidgets = try {
+            hasPlacedWidgets()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            return ImmediateRefreshOutcome("ウィジェット配置を確認できず、更新を予約できませんでした。設定は保存されています。", false, false)
+        }
+        if (!placedWidgets) return ImmediateRefreshOutcome(NO_WIDGETS_MESSAGE, scheduled = false, rendered = false)
         try {
-            if (!hasPlacedWidgets()) {
-                return ImmediateRefreshOutcome(NO_WIDGETS_MESSAGE, scheduled = false, rendered = false)
-            }
             RefreshWorker.enqueueImmediateByUser(this)
-            RainAlertWorker.enqueueImmediateIfConfigured(this)
-            return ImmediateRefreshOutcome(
-                message = REFRESH_ENQUEUED_MESSAGE,
-                scheduled = true,
-                rendered = safeUpdateAll(this),
-            )
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
             return ImmediateRefreshOutcome(
-                message = "更新を予約できませんでした。通信状態を確認して再度お試しください。",
+                "ニュース・天気の更新を予約できませんでした。通信状態を確認して再度お試しください。",
                 scheduled = false,
                 rendered = safeUpdateAll(this),
             )
         }
+        val rainScheduled = try {
+            RainAlertWorker.enqueueImmediateIfConfigured(this)
+            true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            false
+        }
+        val rendered = safeUpdateAll(this)
+        return ImmediateRefreshOutcome(
+            message = when {
+                rainScheduled && rendered -> REFRESH_ENQUEUED_MESSAGE
+                rainScheduled -> "更新を予約しましたが、ウィジェット表示を更新できませんでした。"
+                rendered -> "ニュース・天気の更新を予約しましたが、雨予報の予約に失敗しました。"
+                else -> "ニュース・天気の更新を予約しましたが、雨予報とウィジェット表示の更新に失敗しました。"
+            },
+            scheduled = true,
+            rendered = rendered,
+        )
     }
 }
 
@@ -401,6 +519,10 @@ private sealed interface SettingsLoadState {
 @Composable
 private fun SettingsScreen(
     settings: WidgetSettings,
+    widgetIds: IntArray,
+    selectedWidgetId: Int,
+    onSelectedWidgetId: (Int) -> Unit,
+    onPersonalizationChanged: (Boolean) -> Unit,
     operationMessageState: androidx.compose.runtime.MutableState<String?>,
     onCategoriesChanged: (Set<NewsCategory>, Long, (Boolean) -> Unit) -> Unit,
     onDisplayCountSelected: (Int) -> Unit,
@@ -415,6 +537,7 @@ private fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val canEditNewsWidgetSettings = selectedWidgetId == 0 || settings.personalizationEnabled
     var appRefreshKey by remember { mutableStateOf(0) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -473,6 +596,46 @@ private fun SettingsScreen(
             style = MaterialTheme.typography.titleLarge,
         )
 
+        var targetMenuExpanded by remember { mutableStateOf(false) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("設定対象", modifier = Modifier.weight(1f))
+            Box {
+                OutlinedButton(onClick = { targetMenuExpanded = true }) {
+                    Text(if (selectedWidgetId == 0) "全ウィジェット共通" else "ウィジェット #$selectedWidgetId")
+                }
+                DropdownMenu(expanded = targetMenuExpanded, onDismissRequest = { targetMenuExpanded = false }) {
+                    DropdownMenuItem(text = { Text("全ウィジェット共通") }, onClick = {
+                        targetMenuExpanded = false
+                        onSelectedWidgetId(0)
+                    })
+                    widgetIds.sorted().forEach { id ->
+                        DropdownMenuItem(text = { Text("ウィジェット #$id") }, onClick = {
+                            targetMenuExpanded = false
+                            onSelectedWidgetId(id)
+                        })
+                    }
+                }
+            }
+        }
+        if (selectedWidgetId > 0) {
+            Row(
+                modifier = Modifier.fillMaxWidth().toggleable(
+                    value = settings.personalizationEnabled,
+                    role = Role.Switch,
+                    onValueChange = onPersonalizationChanged,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked = settings.personalizationEnabled, onCheckedChange = null)
+                Text("このウィジェットに個別設定を使う")
+            }
+            Text(
+                if (settings.personalizationEnabled) "ニュースカテゴリ・件数・スタイル・ランチャー設定はこのウィジェット専用です。天気、雨予報、更新間隔は全体共通です。"
+                else "個別設定を有効にすると、現在の共通設定を初期値としてこのウィジェット専用に保存します。天気、雨予報、更新間隔は全体共通です。",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
         operationMessage?.let { message ->
             Text(
                 text = message,
@@ -487,25 +650,29 @@ private fun SettingsScreen(
 
         Text("ニュース表示", style = MaterialTheme.typography.titleMedium)
 
-        SettingBlock(label = "表示カテゴリ") {
-            CategorySelector(
-                selected = settings.selectedCategories,
-                onChanged = onCategoriesChanged,
-            )
-        }
+        if (canEditNewsWidgetSettings) {
+            SettingBlock(label = "表示カテゴリ") {
+                CategorySelector(
+                    selected = settings.selectedCategories,
+                    onChanged = onCategoriesChanged,
+                )
+            }
 
-        SettingRow(label = "表示スタイル") {
-            DisplayStyleMenu(
-                selected = settings.displayStyle,
-                onSelected = onDisplayStyleSelected,
-            )
-        }
+            SettingRow(label = "表示スタイル") {
+                DisplayStyleMenu(
+                    selected = settings.displayStyle,
+                    onSelected = onDisplayStyleSelected,
+                )
+            }
 
-        SettingRow(label = "表示件数") {
-            CountMenu(
-                selected = settings.displayCount,
-                onSelected = onDisplayCountSelected,
-            )
+            SettingRow(label = "表示件数") {
+                CountMenu(
+                    selected = settings.displayCount,
+                    onSelected = onDisplayCountSelected,
+                )
+            }
+        } else {
+            Text("個別設定が無効です。編集するには上のスイッチを有効にするか、設定対象を共通へ切り替えてください。")
         }
 
         SettingRow(label = "更新間隔") {
@@ -518,15 +685,17 @@ private fun SettingsScreen(
             )
         }
 
-        SettingBlock(label = "ランチャーボタン") {
-            LauncherAppSelector(
-                selectedSlots = settings.launcherAppSlots,
-                availableApps = launcherAppOptions,
-                onChanged = { slots ->
-                    operationMessage = "ランチャー設定を保存しています…"
-                    onLauncherAppSlotsChanged(slots) { operationMessage = it }
-                },
-            )
+        if (canEditNewsWidgetSettings) {
+            SettingBlock(label = "ランチャーボタン") {
+                LauncherAppSelector(
+                    selectedSlots = settings.launcherAppSlots,
+                    availableApps = launcherAppOptions,
+                    onChanged = { slots ->
+                        operationMessage = "ランチャー設定を保存しています…"
+                        onLauncherAppSlotsChanged(slots) { operationMessage = it }
+                    },
+                )
+            }
         }
 
         Text("天気・雨予報", style = MaterialTheme.typography.titleMedium)

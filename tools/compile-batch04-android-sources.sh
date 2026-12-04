@@ -81,7 +81,8 @@ mapfile -d '' app_sources < <(find app/src/main/java -type f -name '*.kt' \
   ! -path '*/network/NetworkFailurePolicy.kt' \
   ! -path '*/work/NewsFetchBatch.kt' -print0)
 "$JAVA_HOME/bin/java" -cp "$compiler_cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
-  -no-stdlib -no-reflect -jvm-target 17 -Xfriend-paths="$temp/core-classes" -Xplugin="$compose_plugin" \
+  -no-stdlib -no-reflect -jvm-target 17 -Xfriend-paths="$temp/core-classes" \
+  -Xplugin="$compose_plugin" -Xplugin="$serialization_plugin" \
   -classpath "$temp/core-classes:$classpath" -d "$temp/app-classes" "${app_sources[@]}"
 
 junit="$(find "$cache/junit/junit/4.13.2" -name '*.jar' -print -quit)"

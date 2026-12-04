@@ -20,6 +20,7 @@ import androidx.glance.action.ActionParameters
 import androidx.glance.action.actionParametersOf
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.ActionCallback
@@ -81,7 +82,8 @@ class YWidget : GlanceAppWidget() {
     override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val settings = WidgetPreferences(context).currentSettings()
+        val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
+        val settings = WidgetPreferences(context).currentSettingsForWidget(appWidgetId)
         provideContent {
             YWidgetContent(settings = settings)
         }
@@ -684,7 +686,8 @@ class RefreshAction : ActionCallback {
     ) {
         val appContext = context.applicationContext
         try {
-            RefreshWorker.enqueueImmediateByUser(appContext)
+            val appWidgetId = GlanceAppWidgetManager(appContext).getAppWidgetId(glanceId)
+            RefreshWorker.enqueueImmediateForWidget(appContext, appWidgetId)
             RainAlertWorker.enqueueImmediateIfConfigured(appContext)
             safeUpdateAll(appContext)
         } catch (error: CancellationException) {

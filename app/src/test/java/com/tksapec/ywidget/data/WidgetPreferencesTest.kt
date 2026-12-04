@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -20,6 +21,84 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WidgetPreferencesTest {
+    @Test
+    fun widgetInstanceConfigAndCategoryCacheDriveWidgetProjection() = withPreferences { preferences ->
+        preferences.updateSelectedCategories(setOf(NewsCategory.Top, NewsCategory.World))
+        val candidate = WidgetInstanceConfigEnvelope(records = listOf(WidgetInstanceConfigRecord(42, "12345678-1234-1234-1234-123456789012", 1, true, listOf("Top", "World"), 4, "Standard", emptyLauncherAppSlots())))
+        assertTrue(isValidWidgetInstanceConfig(candidate))
+        val candidateJson = kotlinx.serialization.json.Json { encodeDefaults = true }
+        assertNotNull("${runCatching { candidateJson.encodeToString(candidate) }.exceptionOrNull()}", encodeWidgetInstanceConfig(candidate, candidateJson))
+        val enabled = preferences.setWidgetPersonalizationEnabled(42, true)
+        assertTrue("$enabled", enabled is WidgetConfigMutationResult.Saved)
+        val record = (enabled as WidgetConfigMutationResult.Saved).record
+        val updated = preferences.updateInstanceUserWidgetConfig(
+            42,
+            record.incarnation,
+            record.revision,
+            UserWidgetConfig(
+                selectedCategories = setOf(NewsCategory.World),
+                displayCount = 6,
+                displayStyle = DisplayStyle.Compact,
+                launcherAppSlots = emptyLauncherAppSlots(),
+            ),
+        )
+        assertTrue(updated is WidgetConfigMutationResult.Saved)
+        assertEquals(setOf(NewsCategory.Top, NewsCategory.World), preferences.currentSettings().selectedCategories)
+        preferences.saveNewsCategoryResults(
+            listOf(
+                NewsCategoryFetchUpdate(NewsCategory.Top, listOf(NewsItem("top", "https://example.test/top", "Top")), 10_000L, false, false),
+                NewsCategoryFetchUpdate(NewsCategory.World, listOf(NewsItem("world", "https://example.test/world", "World")), 11_000L, false, false),
+            ),
+            expectedGeneration = preferences.currentSettings().refreshGeneration,
+        )
+        val personal = preferences.currentSettingsForWidget(42)
+        assertEquals(setOf(NewsCategory.World), personal.selectedCategories)
+        assertEquals(listOf("world"), personal.news.map { it.title })
+        assertEquals(6, personal.displayCount)
+        assertEquals(DisplayStyle.Compact, personal.displayStyle)
+        val shared = preferences.currentSettingsForWidget(43)
+        assertEquals(setOf(NewsCategory.Top, NewsCategory.World), shared.selectedCategories)
+        assertEquals(listOf("top", "world"), shared.news.map { it.title })
+    }
+
+    @Test
+    fun personalWidgetDoesNotInheritCommonNewsTimestampOrErrorForOtherCategories() = withPreferences { preferences ->
+        preferences.saveNews(listOf(NewsItem("top", "https://example.test/top", "Top")), 99_000L)
+        preferences.saveNewsError("ニュース取得失敗")
+        val enabled = preferences.setWidgetPersonalizationEnabled(88, true) as WidgetConfigMutationResult.Saved
+        val saved = preferences.updateInstanceUserWidgetConfig(
+            88,
+            enabled.record.incarnation,
+            enabled.record.revision,
+            UserWidgetConfig(setOf(NewsCategory.World), 4, DisplayStyle.Standard, emptyLauncherAppSlots()),
+        )
+        assertTrue(saved is WidgetConfigMutationResult.Saved)
+        val settings = preferences.currentSettingsForWidget(88)
+        assertEquals(0L, settings.newsUpdatedAtMillis)
+        assertNull(settings.lastNewsError)
+    }
+
+    @Test
+    fun commonWidgetDoesNotProjectOrInheritStateFromPersonalCategoryCache() = withPreferences { preferences ->
+        preferences.updateSelectedCategories(setOf(NewsCategory.Top))
+        val enabled = preferences.setWidgetPersonalizationEnabled(89, true) as WidgetConfigMutationResult.Saved
+        val saved = preferences.updateInstanceUserWidgetConfig(
+            89,
+            enabled.record.incarnation,
+            enabled.record.revision,
+            UserWidgetConfig(setOf(NewsCategory.Sports), 4, DisplayStyle.Standard, emptyLauncherAppSlots()),
+        )
+        assertTrue(saved is WidgetConfigMutationResult.Saved)
+        preferences.saveNewsCategoryResults(
+            listOf(NewsCategoryFetchUpdate(NewsCategory.Sports, listOf(NewsItem("sports", "https://example.test/sports", "Sports")), 50_000L, false, false)),
+            expectedGeneration = preferences.currentSettings().refreshGeneration,
+        )
+        val common = preferences.currentSettingsForWidget(90)
+        assertTrue(common.news.isEmpty())
+        assertEquals(0L, common.newsUpdatedAtMillis)
+        assertNull(common.lastNewsError)
+    }
+
     @Test
     fun invalidNewsWriteCannotReplacePreviouslyValidCache() = withPreferences { preferences ->
         assertTrue(
