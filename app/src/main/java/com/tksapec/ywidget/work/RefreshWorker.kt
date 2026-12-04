@@ -108,6 +108,7 @@ class RefreshWorker(
         }
         val manualRequests = preferences.claimPendingManualRefreshRequests(expectedGeneration, liveIds)
         val manualRequestIds = manualRequests.mapTo(mutableSetOf()) { it.requestId }
+        var manualProgressed = false
         val manualInvocation = inputData.getBoolean(MANUAL_REQUEST_INPUT_KEY, false)
         if (manualInvocation && manualRequests.isEmpty()) {
             preferences.clearRefreshQueuedIfGeneration(expectedGeneration)
@@ -116,10 +117,12 @@ class RefreshWorker(
         val manualRainRequests = manualRequests.filter { it.rainAlert }
         if (manualRainRequests.isNotEmpty()) {
             try {
-                RainAlertWorker.enqueueManualRequests(applicationContext, manualRainRequests)
+                val enqueued = RainAlertWorker.enqueueManualRequests(applicationContext, manualRainRequests)
+                if (!enqueued) throw IllegalStateException("手動雨予報要求を予約できませんでした")
                 check(preferences.markManualRainRequestsScheduled(
                     manualRainRequests.mapTo(mutableSetOf()) { it.requestId }, expectedGeneration,
                 )) { "手動雨予報要求の状態を保存できません" }
+                manualProgressed = true
             } catch (error: CancellationException) {
                 preferences.releaseManualRefreshRequests(manualRequestIds, expectedGeneration)
                 throw error
@@ -264,6 +267,16 @@ class RefreshWorker(
                         }
                         val saved = preferences.saveNewsCategoryResults(updateByCategory, expectedGeneration)
                         if (saved) {
+                            val terminalCategories = requestPlan.newsCategories - retryNewsCategories
+                            check(preferences.completeManualRefreshProgress(
+                                requestIds = manualRequestIds,
+                                expectedGeneration = expectedGeneration,
+                                completedCategories = terminalCategories,
+                            )) { "手動ニュース要求の進捗を保存できません" }
+                            val terminalNames = terminalCategories.mapTo(mutableSetOf(), NewsCategory::name)
+                            manualProgressed = manualProgressed || manualRequests.any { request ->
+                                request.categoryNames.any { it in terminalNames }
+                            }
                             logRefreshState("after saveNews", preferences)
                             safeUpdateAll(applicationContext)
                             if (newsSummary.hasNews) successfulServiceCount++
@@ -311,6 +324,15 @@ class RefreshWorker(
                     successfulServiceCount += outcome.successCount
                     failedServiceCount += outcome.failureCount
                     retryWeather = outcome.retry
+                    val completedManualWeatherIds = manualRequests.filter { request ->
+                        request.weather && manualRequestOwnerToken(request) in outcome.completedOwnerTokens
+                    }.mapTo(mutableSetOf()) { it.requestId }
+                    check(preferences.completeManualRefreshProgress(
+                        requestIds = manualRequestIds,
+                        expectedGeneration = expectedGeneration,
+                        completedWeatherRequestIds = completedManualWeatherIds,
+                    )) { "手動天気要求の進捗を保存できません" }
+                    manualProgressed = manualProgressed || completedManualWeatherIds.isNotEmpty()
                     safeUpdateAll(applicationContext)
                 }
             }
@@ -405,7 +427,7 @@ class RefreshWorker(
                     if (!ownsRefreshState || cancelled || retryQueued) {
                         preferences.releaseManualRefreshRequests(manualRequestIds, expectedGeneration)
                     } else {
-                        preferences.acknowledgeManualRefreshRequests(manualRequestIds, expectedGeneration)
+                        preferences.settleManualRefreshRequests(manualRequestIds, expectedGeneration)
                     }
                 }
             }
@@ -447,6 +469,12 @@ class RefreshWorker(
                         logFailure = { message, _ -> Log.w("RefreshWorker", message) },
                         logWarning = { message -> Log.w("RefreshWorker", message) },
                     )
+                    if (!cancelled && !retryQueued && manualProgressed && preferences.hasPendingManualRefreshRequests()) {
+                        runCatching { enqueuePendingManualRequests(applicationContext) }
+                            .onFailure { error ->
+                                Log.w("RefreshWorker", "Could not requeue incomplete manual refresh requests (${error.javaClass.simpleName})")
+                            }
+                    }
                 }
             }
         }
@@ -473,20 +501,28 @@ class RefreshWorker(
             forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
         } else if (targetWidgetId > 0) {
             settingsById[targetWidgetId]?.let { requirements += targetWidgetId to it }
+            if (forcedManual.any { it.appWidgetId == null }) requirements += null to preferences.currentSettings()
+            forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
         } else {
             settingsById.forEach { (id, settings) -> requirements += id to settings }
+            if (forcedManual.any { it.appWidgetId == null }) requirements += null to preferences.currentSettings()
+            forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
         }
         val distinct = requirements.map { (id, settings) ->
             val ownerId = id.takeIf { settings.personalizationEnabled }
             val incarnation = settings.widgetInstanceIncarnation.takeIf { ownerId != null }
-            val revision = settings.widgetConfigRevision.takeIf { ownerId != null } ?: 0L
+            val revision = settings.widgetConfigRevision.takeIf { ownerId != null }
+                ?: preferences.effectiveCommonWeatherRevision(settings)
+            val token = if (ownerId == null) "common" else "widget:$ownerId:$incarnation:$revision"
+            val manuallyRequested = forcedManual.any { manualRequestOwnerToken(it) == token }
             WeatherOwnerRequirement(
-                token = if (ownerId == null) "common" else "widget:$ownerId:$incarnation:$revision",
+                token = token,
                 appWidgetId = ownerId,
                 incarnation = incarnation,
                 revision = revision,
                 settings = settings,
-                force = manualInvocation || targetWidgetId > 0 || !dueOnly,
+                bindingFingerprint = preferences.effectiveWeatherSettingsFingerprint(settings),
+                force = manualInvocation || manuallyRequested || targetWidgetId > 0 || !dueOnly,
             )
         }.distinctBy { it.token }.filter { requirement ->
             requirement.settings.weatherEnabled && requirement.settings.weatherLocationMode != WeatherLocationMode.Disabled
@@ -505,6 +541,8 @@ class RefreshWorker(
         val fixedTargets = mutableMapOf<String, WeatherTarget>()
         var resolutionFailures = 0
         var retry = false
+        val retryOwnerTokens = mutableSetOf<String>()
+        val completedOwnerTokens = mutableSetOf<String>()
 
         for (requirement in candidates) {
             try {
@@ -530,6 +568,7 @@ class RefreshWorker(
                 val transient = isTransientFailure(error)
                 val shouldRetry = transient && shouldRetryTransientFailure(true, runAttemptCount)
                 retry = retry || transient
+                if (shouldRetry) retryOwnerTokens += requirement.token else completedOwnerTokens += requirement.token
                 resolutionFailures++
                 unresolvedBindings += SharedWeatherBinding(
                     appWidgetId = requirement.appWidgetId,
@@ -572,6 +611,7 @@ class RefreshWorker(
                     configRevision = item.requirement.revision,
                     requestKey = key,
                     locationLabel = item.target.label,
+                effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
                     refreshing = true,
                     refreshGeneration = expectedGeneration,
                 )
@@ -592,6 +632,7 @@ class RefreshWorker(
             val owners = outcome.owners.mapNotNull(ownerByToken::get)
             if (outcome.value != null) {
                 val weather = outcome.value
+                completedOwnerTokens += outcome.owners
                 updatedResults[outcome.requestKey] = SharedWeatherResultRecord(
                     requestKey = outcome.requestKey,
                     code = weather.code,
@@ -606,6 +647,7 @@ class RefreshWorker(
                         configRevision = item.requirement.revision,
                         requestKey = item.requestKey,
                         locationLabel = item.target.label,
+                        effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
                     )
                 }
                 successful++
@@ -614,6 +656,7 @@ class RefreshWorker(
                 val transient = isTransientFailure(error)
                 val shouldRetry = transient && shouldRetryTransientFailure(true, runAttemptCount)
                 retry = retry || transient
+                if (shouldRetry) retryOwnerTokens += outcome.owners else completedOwnerTokens += outcome.owners
                 val previous = oldResults[outcome.requestKey] ?: SharedWeatherResultRecord(outcome.requestKey)
                 updatedResults[outcome.requestKey] = previous.copy(
                     lastError = userFacingWeatherErrorMessage(error),
@@ -628,6 +671,7 @@ class RefreshWorker(
                         configRevision = item.requirement.revision,
                         requestKey = item.requestKey,
                         locationLabel = item.target.label,
+                        effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
                         retryPending = shouldRetry,
                     )
                 }
@@ -647,12 +691,18 @@ class RefreshWorker(
                 configRevision = item.requirement.revision,
                 requestKey = item.requestKey,
                 locationLabel = item.target.label,
+                effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
                 retryPending = previousBinding?.retryPending ?: false,
             )
         }
         val saved = preferences.saveSharedWeatherCache(updatedResults.values.toList(), updatedBindings, expectedGeneration)
         if (!saved && preferences.currentSettings().refreshGeneration == expectedGeneration) failed++
-        return WeatherRefreshSummary(successCount = successful, failureCount = failed, retry = retry)
+        return WeatherRefreshSummary(
+            successCount = successful,
+            failureCount = failed,
+            retry = retry,
+            completedOwnerTokens = completedWeatherOwnersForManualProgress(completedOwnerTokens, retryOwnerTokens, saved),
+        )
     }
 
     private fun hasLocationPermission(): Boolean {
@@ -1191,6 +1241,7 @@ private data class WeatherOwnerRequirement(
     val incarnation: String?,
     val revision: Long,
     val settings: WidgetSettings,
+    val bindingFingerprint: String,
     val force: Boolean,
 )
 
@@ -1205,7 +1256,17 @@ private data class WeatherRefreshSummary(
     val successCount: Int = 0,
     val failureCount: Int = 0,
     val retry: Boolean = false,
+    val completedOwnerTokens: Set<String> = emptySet(),
 )
+
+internal fun manualRequestOwnerToken(request: com.tksapec.ywidget.data.ManualRefreshRequest): String =
+    request.appWidgetId?.let { "widget:$it:${request.incarnation}:${request.configRevision}" } ?: "common"
+
+internal fun completedWeatherOwnersForManualProgress(
+    terminalOwnerTokens: Set<String>,
+    retryOwnerTokens: Set<String>,
+    cacheSaved: Boolean,
+): Set<String> = if (cacheSaved) terminalOwnerTokens - retryOwnerTokens else emptySet()
 
 private fun normalizeGeocodeQuery(value: String): String =
     Normalizer.normalize(value.trim(), Normalizer.Form.NFKC).split(Regex("\\s+")).filter(String::isNotBlank)

@@ -49,4 +49,13 @@ class SharedWeatherCacheTest {
         assertFalse(decodeSharedWeatherCache(" ".repeat(MAX_SHARED_WEATHER_CACHE_BYTES + 1)).writable)
         assertNotNull(encodeSharedWeatherCache(SharedWeatherCacheEnvelope()))
     }
+
+    @Test
+    fun bindingCapacityRetainsCommonOwnerAlongsideAllPersonalOwners() {
+        val personal = (1..64).map { id -> SharedWeatherBinding(id, "instance-$id", 1L, null, null) }
+        val common = SharedWeatherBinding(null, null, 99L, null, null)
+        val bounded = boundSharedWeatherCache(SharedWeatherCacheEnvelope(bindings = listOf(common) + personal))
+        assertEquals(65, bounded.bindings.size)
+        assertTrue(bounded.bindings.any { it.appWidgetId == null })
+    }
 }

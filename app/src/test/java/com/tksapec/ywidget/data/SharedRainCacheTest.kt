@@ -37,4 +37,12 @@ class SharedRainCacheTest {
         assertEquals(RainAlertLevel.None.name, result.records.first { it.requestKey == expiredKey }.level)
         assertEquals(RainAlertLevel.Soon.name, result.records.first { it.requestKey == freshKey }.level)
     }
+
+    @Test fun bindingCapacityRetainsCommonOwnerAlongsideAllPersonalOwners() {
+        val personal = (1..64).map { id -> SharedRainBinding(id, "instance-$id", 1L, null) }
+        val common = SharedRainBinding(null, null, 99L, null)
+        val bounded = boundSharedRainCache(SharedRainCacheEnvelope(bindings = listOf(common) + personal))
+        assertEquals(65, bounded.bindings.size)
+        assertTrue(bounded.bindings.any { it.appWidgetId == null })
+    }
 }

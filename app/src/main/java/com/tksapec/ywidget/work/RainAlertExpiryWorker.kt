@@ -53,7 +53,7 @@ class RainAlertExpiryWorker(
         val expired = expireStaleSharedRainRecords(cache.envelope, now)
         val records = expired.records
         val settings = preferences.currentSettings()
-        preferences.saveSharedRainCache(records, cache.envelope.bindings, settings.refreshGeneration)
+        preferences.saveSharedRainCache(records, cache.envelope.bindings, settings.rainAlertGeneration)
         safeUpdateAll(applicationContext)
         val deadlines = records.mapNotNull { record ->
             rainAlertExpiryAtMillis(

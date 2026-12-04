@@ -26,6 +26,7 @@ data class SharedWeatherBinding(
     val configRevision: Long,
     val requestKey: String?,
     val locationLabel: String?,
+    val effectiveSettingsFingerprint: String? = null,
     val unresolvedError: String? = null,
     val retryPending: Boolean = false,
     val refreshing: Boolean = false,
@@ -103,9 +104,13 @@ internal fun projectSharedWeather(
     incarnation: String?,
     revision: Long,
     nowMillis: Long = System.currentTimeMillis(),
+    effectiveSettingsFingerprint: String? = null,
 ): ProjectedWeather? {
     val binding = envelope.bindings.firstOrNull {
-        it.appWidgetId == appWidgetId && it.incarnation == incarnation && it.configRevision == revision
+        it.appWidgetId == appWidgetId && it.incarnation == incarnation &&
+            if (it.effectiveSettingsFingerprint != null && effectiveSettingsFingerprint != null) {
+                it.effectiveSettingsFingerprint == effectiveSettingsFingerprint
+            } else it.configRevision == revision
     } ?: return null
     val result = binding.requestKey?.let { key -> envelope.results.firstOrNull { it.requestKey == key } }
     val fresh = result != null && result.fetchedAtMillis > 0L && result.fetchedAtMillis <= nowMillis &&
@@ -135,7 +140,7 @@ internal fun boundSharedWeatherCache(envelope: SharedWeatherCacheEnvelope): Shar
 private fun isOpaqueWeatherKey(value: String): Boolean = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 private val weatherCacheJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 internal const val SHARED_WEATHER_CACHE_SCHEMA = 1
-internal const val MAX_SHARED_WEATHER_RESULTS = 64
-internal const val MAX_SHARED_WEATHER_BINDINGS = 64
+internal const val MAX_SHARED_WEATHER_RESULTS = 65
+internal const val MAX_SHARED_WEATHER_BINDINGS = 65
 internal const val MAX_SHARED_WEATHER_CACHE_BYTES = 128 * 1024
 internal const val SHARED_WEATHER_TTL_MILLIS = 2 * 60 * 60 * 1_000L

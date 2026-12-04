@@ -20,6 +20,21 @@ import org.junit.Test
 
 class RefreshWorkerPolicyTest {
     @Test
+    fun manualWeatherProgressCompletesOnlyDurableTerminalOwners() {
+        assertEquals(
+            setOf("widget:1:inc:1"),
+            completedWeatherOwnersForManualProgress(
+                terminalOwnerTokens = setOf("widget:1:inc:1", "widget:2:inc:1"),
+                retryOwnerTokens = setOf("widget:2:inc:1"),
+                cacheSaved = true,
+            ),
+        )
+        assertTrue(completedWeatherOwnersForManualProgress(
+            terminalOwnerTokens = setOf("widget:1:inc:1"), retryOwnerTokens = emptySet(), cacheSaved = false,
+        ).isEmpty())
+    }
+
+    @Test
     fun receiverSetupRunsOnlyForWidgetAndLifecycleBroadcasts() {
         assertTrue(shouldRunWidgetRefreshSetup("android.appwidget.action.APPWIDGET_ENABLED"))
         assertTrue(shouldRunWidgetRefreshSetup(android.appwidget.AppWidgetManager.ACTION_APPWIDGET_UPDATE))

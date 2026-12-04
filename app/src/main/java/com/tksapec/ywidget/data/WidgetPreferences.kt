@@ -29,6 +29,40 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
 
     val settingsFlow: Flow<WidgetSettings> = dataStore.data.map(::decodeCommonSettings)
 
+    fun effectiveCommonBindingRevision(common: WidgetSettings): Long = effectiveCommonRainRevision(common)
+
+    fun effectiveCommonWeatherRevision(common: WidgetSettings): Long = fingerprintRevision(effectiveWeatherSettingsFingerprint(common))
+
+    fun effectiveCommonRainRevision(common: WidgetSettings): Long = fingerprintRevision(effectiveRainSettingsFingerprint(common))
+
+    fun effectiveWeatherSettingsFingerprint(settings: WidgetSettings): String = listOf(
+        settings.weatherLocationMode.name, settings.fixedLocationQuery.trim(),
+        settings.fixedLatitude?.toString().orEmpty(), settings.fixedLongitude?.toString().orEmpty(),
+        settings.rainAlertEnabled.toString(),
+    ).joinToString("|")
+
+    fun effectiveRainSettingsFingerprint(settings: WidgetSettings): String =
+        effectiveWeatherSettingsFingerprint(settings)
+
+    fun effectiveWeatherSettingsFingerprint(common: WidgetSettings, personalized: Boolean, config: UserWidgetConfig?): String {
+        val mode = config?.weatherLocationModeOverride ?: common.weatherLocationMode
+        val query = config?.fixedLocationQueryOverride ?: common.fixedLocationQuery
+        return listOf(mode.name, query.trim(), common.fixedLatitude?.toString().orEmpty(),
+            common.fixedLongitude?.toString().orEmpty(), (config?.rainAlertEnabledOverride ?: common.rainAlertEnabled).toString()).joinToString("|")
+    }
+
+    fun effectiveRainSettingsFingerprint(common: WidgetSettings, personalized: Boolean, config: UserWidgetConfig?): String =
+        effectiveWeatherSettingsFingerprint(common, personalized, config)
+
+    private fun effectiveCommonBindingRevisionForSettings(common: WidgetSettings): Long {
+        return fingerprintRevision(effectiveRainSettingsFingerprint(common))
+    }
+
+    private fun fingerprintRevision(fingerprint: String): Long {
+        val bytes = java.security.MessageDigest.getInstance("SHA-256").digest(fingerprint.toByteArray(Charsets.UTF_8))
+        return java.nio.ByteBuffer.wrap(bytes, 0, Long.SIZE_BYTES).long and Long.MAX_VALUE
+    }
+
     private fun decodeCommonSettings(preferences: Preferences): WidgetSettings {
         val category = NewsCategory.fromName(preferences[Keys.category] ?: NewsCategory.Top.name)
         val selectedCategories = decodeCategories(
@@ -127,18 +161,28 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             legacyRefreshing = common.newsRefreshing,
         )
         val weatherCache = decodeSharedWeatherCache(preferences[Keys.sharedWeatherCache])
+        val commonWeatherOwner = !personalized || (userConfig?.weatherLocationModeOverride == null &&
+            userConfig?.fixedLocationQueryOverride == null)
+        val commonRainOwner = !personalized || (userConfig?.rainAlertEnabledOverride == null &&
+            userConfig?.weatherLocationModeOverride == null && userConfig?.fixedLocationQueryOverride == null)
+        val commonWeatherRevision = effectiveCommonWeatherRevision(common)
+        val commonRainRevision = effectiveCommonRainRevision(common)
+        val weatherFingerprint = effectiveWeatherSettingsFingerprint(common, personalized, userConfig)
+        val rainFingerprint = effectiveRainSettingsFingerprint(common, personalized, userConfig)
         val scopedWeather = projectSharedWeather(
             envelope = weatherCache.envelope,
-            appWidgetId = appWidgetId.takeIf { personalized },
-            incarnation = record?.incarnation.takeIf { personalized },
-            revision = record?.revision?.takeIf { personalized } ?: 0L,
+            appWidgetId = appWidgetId.takeIf { personalized && !commonWeatherOwner },
+            incarnation = record?.incarnation.takeIf { personalized && !commonWeatherOwner },
+            revision = if (personalized && !commonWeatherOwner) record?.revision ?: 0L else commonWeatherRevision,
+            effectiveSettingsFingerprint = weatherFingerprint,
         )
         val rainCache = decodeSharedRainCache(preferences[Keys.sharedRainCache])
         val scopedRain = projectSharedRain(
             envelope = rainCache.envelope,
-            appWidgetId = appWidgetId.takeIf { personalized },
-            incarnation = record?.incarnation.takeIf { personalized },
-            revision = record?.revision?.takeIf { personalized } ?: 0L,
+            appWidgetId = appWidgetId.takeIf { personalized && !commonRainOwner },
+            incarnation = record?.incarnation.takeIf { personalized && !commonRainOwner },
+            revision = if (personalized && !commonRainOwner) record?.revision ?: 0L else commonRainRevision,
+            effectiveSettingsFingerprint = rainFingerprint,
         )
         val individualWeatherOverride = personalized &&
             (userConfig?.weatherLocationModeOverride != null || userConfig?.fixedLocationQueryOverride != null)
@@ -224,17 +268,42 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     ): Boolean {
         var saved = false
         dataStore.edit { preferences ->
-            if (!generationMatches(preferences, expectedGeneration)) return@edit
+            if ((preferences[Keys.rainAlertGeneration] ?: 0L) != expectedGeneration) return@edit
             val read = decodeSharedRainCache(preferences[Keys.sharedRainCache])
             if (!read.writable) return@edit
-            val recordMap = read.envelope.records.associateBy { it.requestKey }.toMutableMap()
+            val currentCommonSettings = decodeCommonSettings(preferences)
+            val configRead = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
+            if (!configRead.writable) return@edit
+            val liveConfig = configRead.envelope.records.associateBy { it.appWidgetId }
+            fun currentBinding(binding: SharedRainBinding): Boolean {
+                val id = binding.appWidgetId ?: return binding.effectiveSettingsFingerprint?.let {
+                    it == effectiveRainSettingsFingerprint(currentCommonSettings)
+                } ?: (binding.configRevision == effectiveCommonRainRevision(currentCommonSettings))
+                val record = liveConfig[id]?.takeIf { it.enabled && it.incarnation == binding.incarnation } ?: return false
+                val fingerprint = effectiveRainSettingsFingerprint(currentCommonSettings, true, record.toUserWidgetConfig())
+                return binding.effectiveSettingsFingerprint?.let { it == fingerprint } ?: (binding.configRevision == record.revision)
+            }
+            val recordMap = read.envelope.records.filter { !it.refreshing || it.refreshGeneration == expectedGeneration }
+                .associateBy { it.requestKey }.toMutableMap()
             records.forEach { recordMap[it.requestKey] = it }
-            val bindingMap = read.envelope.bindings.associateBy { Triple(it.appWidgetId, it.incarnation, it.configRevision) }.toMutableMap()
-            bindings.forEach { bindingMap[Triple(it.appWidgetId, it.incarnation, it.configRevision)] = it }
+            val bindingMap = read.envelope.bindings.filter(::currentBinding)
+                .filter { !it.refreshing || it.refreshGeneration == expectedGeneration }
+                .associateBy { Triple(it.appWidgetId, it.incarnation, it.configRevision) }.toMutableMap()
+            bindings.forEach { binding ->
+                if (!currentBinding(binding)) return@forEach
+                bindingMap[Triple(binding.appWidgetId, binding.incarnation, binding.configRevision)] = binding
+            }
             val next = boundSharedRainCache(SharedRainCacheEnvelope(records = recordMap.values.toList(), bindings = bindingMap.values.toList()))
             preferences[Keys.sharedRainCache] = encodeSharedRainCache(next) ?: return@edit
-            val common = next.bindings.firstOrNull { it.appWidgetId == null && it.configRevision == 0L }
-            if (common != null) {
+            val currentCommon = decodeCommonSettings(preferences)
+            val common = next.bindings.firstOrNull {
+                it.appWidgetId == null && (it.configRevision == effectiveCommonRainRevision(currentCommon) ||
+                    it.effectiveSettingsFingerprint == effectiveRainSettingsFingerprint(currentCommon))
+            }
+            val unrelatedPersonalWrite = common == null && bindings.none { it.appWidgetId == null }
+            if (bindings.none { it.appWidgetId == null } && !unrelatedPersonalWrite) clearRainAlertCache(preferences)
+            if (common != null && (common.configRevision == effectiveCommonRainRevision(decodeCommonSettings(preferences)) ||
+                    common.effectiveSettingsFingerprint == effectiveRainSettingsFingerprint(decodeCommonSettings(preferences)))) {
                 val record = common.requestKey?.let { key -> next.records.firstOrNull { it.requestKey == key } }
                 if (record != null) {
                     preferences[Keys.rainAlertLevel] = record.level
@@ -248,6 +317,8 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                     clearRainAlertCache(preferences)
                     common.unresolvedError?.let { preferences[Keys.lastRainAlertError] = it }
                 }
+            } else if (!unrelatedPersonalWrite && bindings.any { it.appWidgetId == null }) {
+                clearRainAlertCache(preferences)
             }
             saved = true
         }
@@ -257,7 +328,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     suspend fun clearSharedRainRefreshing(expectedGeneration: Long): Boolean {
         var saved = false
         dataStore.edit { preferences ->
-            if (!generationMatches(preferences, expectedGeneration)) return@edit
+            if ((preferences[Keys.rainAlertGeneration] ?: 0L) != expectedGeneration) return@edit
             val read = decodeSharedRainCache(preferences[Keys.sharedRainCache])
             if (!read.writable) return@edit
             val next = read.envelope.copy(
@@ -280,17 +351,39 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             if (!generationMatches(preferences, expectedGeneration)) return@edit
             val read = decodeSharedWeatherCache(preferences[Keys.sharedWeatherCache])
             if (!read.writable) return@edit
+            val currentCommonSettings = decodeCommonSettings(preferences)
+            val configRead = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
+            if (!configRead.writable) return@edit
+            val liveConfig = configRead.envelope.records.associateBy { it.appWidgetId }
+            fun currentBinding(binding: SharedWeatherBinding): Boolean {
+                val id = binding.appWidgetId ?: return binding.effectiveSettingsFingerprint?.let {
+                    it == effectiveWeatherSettingsFingerprint(currentCommonSettings)
+                } ?: (binding.configRevision == effectiveCommonWeatherRevision(currentCommonSettings))
+                val record = liveConfig[id]?.takeIf { it.enabled && it.incarnation == binding.incarnation } ?: return false
+                val fingerprint = effectiveWeatherSettingsFingerprint(currentCommonSettings, true, record.toUserWidgetConfig())
+                return binding.effectiveSettingsFingerprint?.let { it == fingerprint } ?: (binding.configRevision == record.revision)
+            }
             val resultMap = read.envelope.results.associateBy { it.requestKey }.toMutableMap()
             results.forEach { resultMap[it.requestKey] = it }
-            val bindingMap = read.envelope.bindings.associateBy { Triple(it.appWidgetId, it.incarnation, it.configRevision) }.toMutableMap()
-            bindings.forEach { binding -> bindingMap[Triple(binding.appWidgetId, binding.incarnation, binding.configRevision)] = binding }
+            val bindingMap = read.envelope.bindings.filter(::currentBinding)
+                .associateBy { Triple(it.appWidgetId, it.incarnation, it.configRevision) }.toMutableMap()
+            bindings.forEach { binding ->
+                if (!currentBinding(binding)) return@forEach
+                bindingMap[Triple(binding.appWidgetId, binding.incarnation, binding.configRevision)] = binding
+            }
             val next = boundSharedWeatherCache(
                 SharedWeatherCacheEnvelope(results = resultMap.values.toList(), bindings = bindingMap.values.toList()),
             )
             val encoded = encodeSharedWeatherCache(next) ?: return@edit
             preferences[Keys.sharedWeatherCache] = encoded
-            val commonBinding = next.bindings.firstOrNull { it.appWidgetId == null }
-            if (commonBinding != null) {
+            val currentCommon = decodeCommonSettings(preferences)
+            val commonBinding = next.bindings.firstOrNull {
+                it.appWidgetId == null && (it.configRevision == effectiveCommonWeatherRevision(currentCommon) ||
+                    it.effectiveSettingsFingerprint == effectiveWeatherSettingsFingerprint(currentCommon))
+            }
+            if (commonBinding == null && bindings.none { it.appWidgetId == null }) {
+                // Personal/shared-cache writes must not clear legacy common compatibility values.
+            } else if (commonBinding != null) {
                 val result = commonBinding.requestKey?.let { key -> next.results.firstOrNull { it.requestKey == key } }
                 preferences[Keys.weatherRefreshing] = commonBinding.refreshing || result?.refreshing == true
                 if (result?.code != null && result.temperatureCelsius != null) {
@@ -309,13 +402,15 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                     preferences[Keys.lastWeatherError] = commonBinding.unresolvedError
                     preferences[Keys.weatherRefreshing] = commonBinding.refreshing
                     updateRefreshRetryTargets(preferences, weather = commonBinding.retryPending)
-                } else if (commonBinding.requestKey == null) {
+                } else if (commonBinding.requestKey == null && bindings.any { it.appWidgetId == null }) {
                     preferences.remove(Keys.weatherCode)
                     preferences.remove(Keys.temperatureCelsius)
                     preferences[Keys.weatherUpdatedAtMillis] = 0L
                     preferences.remove(Keys.lastWeatherError)
                     updateRefreshRetryTargets(preferences, weather = false)
                 }
+            } else if (bindings.any { it.appWidgetId == null }) {
+                clearWeatherCache(preferences)
             }
             saved = true
         }
@@ -360,11 +455,16 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             val config = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
             val currentRecord = appWidgetId?.let { id -> config.envelope.records.firstOrNull { it.appWidgetId == id } }
             if (appWidgetId != null && (currentRecord?.incarnation != expectedIncarnation || (currentRecord?.revision ?: 0L) != expectedRevision)) return@edit
+            val currentUserConfig = currentRecord?.toUserWidgetConfig()
+            val isCommonEffective = appWidgetId == null || currentRecord?.enabled != true ||
+                (currentUserConfig?.weatherLocationModeOverride ?: common.weatherLocationMode) == common.weatherLocationMode &&
+                (currentUserConfig?.fixedLocationQueryOverride ?: common.fixedLocationQuery) == common.fixedLocationQuery &&
+                (currentUserConfig?.rainAlertEnabledOverride ?: common.rainAlertEnabled) == common.rainAlertEnabled
             val request = ManualRefreshRequest(
                 requestId = UUID.randomUUID().toString(),
-                appWidgetId = appWidgetId,
-                incarnation = expectedIncarnation,
-                configRevision = expectedRevision,
+                appWidgetId = if (rainAlert && isCommonEffective) null else appWidgetId,
+                incarnation = if (rainAlert && isCommonEffective) null else expectedIncarnation,
+                configRevision = if (rainAlert && isCommonEffective) effectiveCommonBindingRevision(common) else expectedRevision,
                 categoryNames = categoryNames.distinct().sorted(),
                 weather = weather,
                 rainAlert = rainAlert,
@@ -375,7 +475,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             if (!read.writable) return@edit
             val existingIndex = read.envelope.requests.indexOfFirst { queued ->
                 queued.appWidgetId == request.appWidgetId && queued.incarnation == request.incarnation &&
-                    queued.configRevision == request.configRevision && queued.categoryNames == request.categoryNames &&
+                queued.configRevision == request.configRevision && queued.categoryNames == request.categoryNames &&
                     queued.weather == request.weather && queued.rainAlert == request.rainAlert && queued.force == request.force
             }
             val requests = read.envelope.requests.toMutableList()
@@ -383,7 +483,10 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 if (requests.size >= MAX_MANUAL_REFRESH_REQUESTS) return@edit
                 requests += request
             }
-            val encoded = encodeManualRefreshRequests(ManualRefreshRequestEnvelope(requests = requests)) ?: return@edit
+            val normalizedRequests = requests.map { queued ->
+                if (queued.appWidgetId == null && queued.rainAlert) queued.copy(configRevision = effectiveCommonBindingRevision(common)) else queued
+            }
+            val encoded = encodeManualRefreshRequests(ManualRefreshRequestEnvelope(requests = normalizedRequests)) ?: return@edit
             val oldGeneration = preferences[Keys.refreshGeneration] ?: 0L
             val active = preferences[Keys.refreshQueued] == true || preferences[Keys.newsRefreshing] == true ||
                 preferences[Keys.weatherRefreshing] == true
@@ -392,7 +495,6 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 preferences[Keys.refreshGeneration] = next
                 clearStaleNewsRefreshingMarkers(preferences, next)
                 clearStaleSharedWeatherMarkers(preferences, next)
-                clearStaleSharedRainMarkers(preferences, next)
                 preferences[Keys.refreshStartedAtMillis] = 0L
                 preferences[Keys.newsRefreshing] = false
                 preferences[Keys.weatherRefreshing] = false
@@ -472,6 +574,26 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         return saved
     }
 
+    suspend fun settleManualRefreshRequests(requestIds: Set<String>, expectedGeneration: Long): Boolean {
+        if (requestIds.isEmpty()) return true
+        var saved = false
+        dataStore.edit { preferences ->
+            if (!generationMatches(preferences, expectedGeneration)) return@edit
+            val read = decodeManualRefreshRequests(preferences[Keys.pendingManualRefreshRequests])
+            if (!read.writable) return@edit
+            val updated = read.envelope.requests.mapNotNull { request ->
+                if (request.requestId !in requestIds || request.claimedGeneration != expectedGeneration) request
+                else if (request.categoryNames.isEmpty() && !request.weather && !request.rainAlert) null
+                else request.copy(claimedGeneration = null)
+            }
+            preferences[Keys.pendingManualRefreshRequests] = encodeManualRefreshRequests(
+                ManualRefreshRequestEnvelope(requests = updated),
+            ) ?: return@edit
+            saved = true
+        }
+        return saved
+    }
+
     suspend fun markManualRainRequestsScheduled(requestIds: Set<String>, expectedGeneration: Long): Boolean {
         if (requestIds.isEmpty()) return true
         var saved = false
@@ -485,6 +607,39 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 } else request
             })
             preferences[Keys.pendingManualRefreshRequests] = encodeManualRefreshRequests(next) ?: return@edit
+            saved = true
+        }
+        return saved
+    }
+
+    suspend fun completeManualRefreshProgress(
+        requestIds: Set<String>,
+        expectedGeneration: Long,
+        completedCategories: Set<NewsCategory> = emptySet(),
+        completedWeatherRequestIds: Set<String> = emptySet(),
+    ): Boolean {
+        if (requestIds.isEmpty()) return true
+        var saved = false
+        dataStore.edit { preferences ->
+            if (!generationMatches(preferences, expectedGeneration)) return@edit
+            val read = decodeManualRefreshRequests(preferences[Keys.pendingManualRefreshRequests])
+            if (!read.writable) return@edit
+            val updated = read.envelope.requests.mapNotNull { request ->
+                if (request.requestId !in requestIds || request.claimedGeneration != expectedGeneration) request
+                else {
+                    val remainingCategories = request.categoryNames.filterNot { name ->
+                        NewsCategory.fromName(name)?.let { it in completedCategories } == true
+                    }
+                    val next = request.copy(
+                        categoryNames = remainingCategories,
+                        weather = request.weather && request.requestId !in completedWeatherRequestIds,
+                    )
+                    next.takeIf { it.categoryNames.isNotEmpty() || it.weather || it.rainAlert }
+                }
+            }
+            preferences[Keys.pendingManualRefreshRequests] = encodeManualRefreshRequests(
+                ManualRefreshRequestEnvelope(requests = updated),
+            ) ?: return@edit
             saved = true
         }
         return saved
@@ -560,9 +715,10 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 legacyNews = common.news,
                 includeUncategorizedLegacy = !allCommonSucceeded,
             )
-            val legacy = preparePersistedNewsCache(projection, json) ?: return@edit
+            val legacy = preparePersistedNewsCache(projection, json)
             preferences[Keys.newsCategoryCache] = encoded
-            preferences[Keys.newsJson] = legacy.encodedJson
+            if (legacy != null) preferences[Keys.newsJson] = legacy.encodedJson
+            else if (allCommonSucceeded) preferences.remove(Keys.newsJson)
             val commonRecords = envelope.records.filter { it.categoryName in commonCategories.map(NewsCategory::name) }
             val newest = commonRecords.map { it.successAtMillis }.filter { it > 0L }.minOrNull() ?: 0L
             preferences[Keys.newsUpdatedAtMillis] = newest
@@ -751,6 +907,11 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 return@edit
             }
             preferences[Keys.widgetInstanceConfig] = encoded
+            val weatherChanged = current.weatherLocationModeOverride != updated.weatherLocationModeOverride ||
+                current.fixedLocationQueryOverride != updated.fixedLocationQueryOverride
+            val rainChanged = weatherChanged || current.rainAlertEnabledOverride != updated.rainAlertEnabledOverride
+            if (weatherChanged) invalidateRefreshGeneration(preferences)
+            if (rainChanged) invalidateRainAlertGeneration(preferences)
             result = WidgetConfigMutationResult.Saved(updated)
         }
         return result
@@ -965,7 +1126,6 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 it[Keys.refreshGeneration] = generation
                 clearStaleNewsRefreshingMarkers(it, generation)
                 clearStaleSharedWeatherMarkers(it, generation)
-                clearStaleSharedRainMarkers(it, generation)
                 if (clearPreviousRetryTargets) it.remove(Keys.refreshRetryTargets)
                 it[Keys.newsRefreshing] = false
                 it[Keys.weatherRefreshing] = false
@@ -1085,20 +1245,6 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         )
         if (cleared != read.envelope) encodeSharedWeatherCache(boundSharedWeatherCache(cleared))
             ?.let { preferences[Keys.sharedWeatherCache] = it }
-    }
-
-    private fun clearStaleSharedRainMarkers(
-        preferences: androidx.datastore.preferences.core.MutablePreferences,
-        activeGeneration: Long,
-    ) {
-        val read = decodeSharedRainCache(preferences[Keys.sharedRainCache])
-        if (!read.writable) return
-        val cleared = read.envelope.copy(
-            records = read.envelope.records.map { record -> if (record.refreshing && record.refreshGeneration != activeGeneration) record.copy(refreshing = false, refreshGeneration = null) else record },
-            bindings = read.envelope.bindings.map { binding -> if (binding.refreshing && binding.refreshGeneration != activeGeneration) binding.copy(refreshing = false, refreshGeneration = null) else binding },
-        )
-        if (cleared != read.envelope) encodeSharedRainCache(boundSharedRainCache(cleared))
-            ?.let { preferences[Keys.sharedRainCache] = it }
     }
 
     suspend fun markRefreshRunning(
@@ -1418,6 +1564,8 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     private fun invalidateRefreshGeneration(preferences: androidx.datastore.preferences.core.MutablePreferences) {
         val next = nextGeneration(preferences[Keys.refreshGeneration] ?: 0L)
         preferences[Keys.refreshGeneration] = next
+        clearStaleNewsRefreshingMarkers(preferences, next)
+        clearStaleSharedWeatherMarkers(preferences, next)
         preferences[Keys.refreshQueued] = false
         preferences[Keys.refreshQueuedAtMillis] = 0L
         preferences[Keys.newsRefreshing] = false
@@ -1427,7 +1575,24 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     }
 
     private fun invalidateRainAlertGeneration(preferences: androidx.datastore.preferences.core.MutablePreferences) {
-        preferences[Keys.rainAlertGeneration] = nextGeneration(preferences[Keys.rainAlertGeneration] ?: 0L)
+        val next = nextGeneration(preferences[Keys.rainAlertGeneration] ?: 0L)
+        preferences[Keys.rainAlertGeneration] = next
+        clearAllSharedRainMarkers(preferences)
+    }
+
+    private fun clearAllSharedRainMarkers(preferences: androidx.datastore.preferences.core.MutablePreferences) {
+        val read = decodeSharedRainCache(preferences[Keys.sharedRainCache])
+        if (!read.writable) return
+        val cleared = read.envelope.copy(
+            records = read.envelope.records.map { record ->
+                if (record.refreshing) record.copy(refreshing = false, refreshGeneration = null) else record
+            },
+            bindings = read.envelope.bindings.map { binding ->
+                if (binding.refreshing) binding.copy(refreshing = false, refreshGeneration = null) else binding
+            },
+        )
+        if (cleared != read.envelope) encodeSharedRainCache(boundSharedRainCache(cleared))
+            ?.let { preferences[Keys.sharedRainCache] = it }
     }
 
     private fun clearNewsCache(preferences: androidx.datastore.preferences.core.MutablePreferences) {

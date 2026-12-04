@@ -27,6 +27,7 @@ data class SharedRainBinding(
     val incarnation: String?,
     val configRevision: Long,
     val requestKey: String?,
+    val effectiveSettingsFingerprint: String? = null,
     val unresolvedError: String? = null,
     val retryPending: Boolean = false,
     val refreshing: Boolean = false,
@@ -104,9 +105,13 @@ internal fun projectSharedRain(
     appWidgetId: Int?,
     incarnation: String?,
     revision: Long,
+    effectiveSettingsFingerprint: String? = null,
 ): ProjectedRain? {
     val binding = envelope.bindings.firstOrNull {
-        it.appWidgetId == appWidgetId && it.incarnation == incarnation && it.configRevision == revision
+        it.appWidgetId == appWidgetId && it.incarnation == incarnation &&
+            if (it.effectiveSettingsFingerprint != null && effectiveSettingsFingerprint != null) {
+                it.effectiveSettingsFingerprint == effectiveSettingsFingerprint
+            } else it.configRevision == revision
     } ?: return null
     val result = binding.requestKey?.let { key -> envelope.records.firstOrNull { it.requestKey == key } }
     return ProjectedRain(
@@ -154,6 +159,6 @@ internal fun expireStaleSharedRainRecords(envelope: SharedRainCacheEnvelope, now
 private fun isOpaqueRainKey(value: String): Boolean = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 private val rainCacheJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 internal const val SHARED_RAIN_CACHE_SCHEMA = 1
-internal const val MAX_SHARED_RAIN_RECORDS = 64
-internal const val MAX_SHARED_RAIN_BINDINGS = 64
+internal const val MAX_SHARED_RAIN_RECORDS = 65
+internal const val MAX_SHARED_RAIN_BINDINGS = 65
 internal const val MAX_SHARED_RAIN_CACHE_BYTES = 128 * 1024
