@@ -1,36 +1,53 @@
 # Batch 07C 実装・検証報告
 
-## 基準と状態
+## 基準と登録状態
 
-指示書`review/instructions`の`docs/review/BATCH-07C.md`はblob `7bf82fb6803829052dc33c3a55e9ed7e9388111b`を取得して確認。作業基準`renewal/develop`は`ace865428dbb30a5e5236e72b265b5bbe224ceb3`（tree `ec8bfdfd2281058a44ebf404c64f6fcd5fae0aee`）。作業対象は既存の隔離worktreeで、先行Batch 07A/07Bの検証済み差分を維持して継続した。検証と独立レビューを完了後、差分を基準treeと照合して期待SHA付きnon-force更新で登録する。PRおよびGitHub Actionsは作成・起動しない。
+- `review/instructions`の最新版`docs/review/BATCH-07C.md`を再取得し、blob SHA `7bf82fb6803829052dc33c3a55e9ed7e9388111b`を確認した。
+- 指示書記載の作業基準`renewal/develop`は`ace865428dbb30a5e5236e72b265b5bbe224ceb3`（tree `ec8bfdfd2281058a44ebf404c64f6fcd5fae0aee`）。この作業開始時のremote HEADは先行候補`49c237ed687a0f1c3cbbcb9922e1bd7ca7f8f290`で、GitHub compareとread-only `ls-remote`の両方で一致を確認した。
+- 先行候補に対する追加修正のみを隔離worktreeへまとめ、全検証と独立再レビュー完了後に、`renewal/develop`へ期待SHA付きnon-force更新で登録する。PR、Actions、Batch 08には着手しない。
 
-## 対応内容
+## A — R-043〜048の修正と再現
 
-- R-043: 雨地域の取得計画をdue/fresh/deferredに分類し、上限超過や取得間隔内の地域をエラー扱いせず既存recordを保持。Worker本番経路と共通のDataStore保存関数を使用し、実取得keyだけを所有世代付きでmark/finalizeする。雨専用世代によりニュース/天気世代変更で雨結果を破棄しない。
-- R-044: 天気/雨bindingを実効設定fingerprintへ結び付け、共通地域変更後に旧bindingや旧表示値を投影しない。共有結果recordは他owner向けに保持。binding投影と保存で現在のfingerprint/incarnationを照合し、古いrevisionを整理する。表示style等が同じfingerprintならbindingを維持し、共通/個別ownerを65枠で保持する。
-- R-045: 共通値と実効値が一致するWidgetの手動雨要求を共通scopeへ正規化し、enqueue成功時のみrain部分を永続要求から取り除く。Workerのscope生成・照合で同一revision helperを使用し、helperを通した一致/不一致をテスト。
-- R-046: 手動要求のclaim/release/reclaim/部分進捗をDataStoreに永続化。通常完了時も全requestをblind ACKせず、完了済み項目のみ消して残件はunclaimする。実進捗があり残件が続く場合はAPPEND_OR_REPLACEで後続Workerを予約。成功したニュースカテゴリ/天気ownerを記録し、WorkManager retryでは未完了分を残す。雨は保存済み`retryPending` keyのみforceし、成功済み/恒久失敗keyは現在の手動retry chainで抑止する。次の定期更新は通常due判定を行う。
-- R-047: 共通ニュース表示が空でもカテゴリ別取得結果をキャッシュに保存し、空の共通projectionをlegacy JSONへ無理にserializeしない。
-- R-048: refresh generationはニュース/天気markerを所有し、rainAlertGenerationは雨marker/cache commit/expiryを所有する。各世代変更時に対応する古いmarkerを掃除し、旧Workerの終端処理が新世代markerを解除できないようにする。
-- 統合回帰: 個別設定を有効にしていても実効雨設定が共通値と一致するWidgetは共通ownerを共有し、全Widgetが個別設定ONでも定期更新が止まらないことを検証した。
-- Cache容量は最大64個の個別Widgetと共通ownerを同時に保持できるよう、天気/雨のbindingと地域record上限を65へ整合させた。
-- Widgetサイズ、基本レイアウト、既存機能・設定、Manifest、権限、依存、Gradle/version/署名は変更していない。
+- **R-043 P1:** 雨取得計画を`due`・`fresh`・`deferred`に分類し、取得しないfresh/上限繰越地域を失敗扱いにしない。Workerとテストが共有する`executeRainRefresh`が選択地域のみmarkerを持ち、世代所有権を検証して結果・bindingを保存する。保存拒否、途中取消、未知schema、fresh/上限超過、取得成功、retry成功後のmarker/error終了をDataStore-backedで検証。
+- **R-044 P1:** 天気・雨のbindingを実効設定fingerprintへ結び、共通地域変更・個別設定変更後に旧結果を投影しない。取得結果recordは共有のまま保持し、binding投影・保存時にowner/incarnationとfingerprintを検証。未取得・失敗・null・期限切れをlegacy共通値で復活・合成しない。個別overrideの実効値がcommonと一致する雨ownerについて、Workerと表示projectionが同じcommon bindingを使うよう修正した。
+- **R-045 P2:** 手動雨要求のscopeを実効rain設定に正規化。共通設定と同じ個別設定や共通modeのWidget ID付き要求をcommon ownerへ解決する。rain要求はWorkManager予約の成功だけではACKせず、Rain Workerの終端保存後に完了する。style-only revision変更中も実効scopeが同じなら要求を保持する。
+- **R-046 P2:** DataStoreの手動要求を要求ID単位でclaim/release/再claim/部分完了させ、weather/rain/category別に終端した意図だけを除く。天気Worker本番処理を`executeWeatherRefresh`へ抽出し、Worker自身も同関数を呼ぶ。成功・非retry失敗・retry・region cap未実行を区別し、最終cache保存成功後にowner要求を完了。雨は成功/恒久失敗keyを再forceせず、一時失敗keyだけをretry。雨Workerの入力要求IDとscopeにより重複実行後のACKも冪等にした。
+- **R-047 P2:** 共通ニュースprojectionが空でも個別カテゴリ結果を独立保存する。未取得/失敗カテゴリを成功扱いにせず、既存記事・容量・失敗状態を保持。
+- **R-048 P2:** refresh/news/weather世代とrainAlert世代を分離し、marker書込み・保存・終了を所有世代でguard。世代置換時に旧markerを掃除し、旧Workerが新所有者のmarkerを解除しない。
 
-## 検証と独立レビュー
+## B〜C — 状態遷移・公平性・互換性
 
-- 最終Cloud検証はexit 0。`JAVA_HOME=/workspace/.ywidget-tools/jdk-17 GRADLE_USER_HOME=/workspace/.ywidget-tools/gradle-home ./tools/compile-batch04-android-sources.sh`がcore 11ソース、Android依存製品20ソース、33 test classes / 322 testsをコンパイル・実行し、全件成功。Android API 35 stubとキャッシュ済み依存/compiler pluginsを使用。Gradle task/APK buildではない。
-- DataStore-backedテストは`RainAlertWorker`が呼ぶ`executeRainRefresh`を実行し、fake fetchでdue/fresh/deferred、region cap、persist/render、transient失敗→retry→成功、成功済みkeyを再取得しない動作を確認。Workerの要求scope matcherと同じhelperに対するcommon scope一致/旧revision拒否も確認。
-- 手動要求のclaim/release/reclaim/完了項目の除外、雨enqueue後のdurable部分完了、ニュース/天気成功ownerの永続進捗、設定fingerprint投影、古いbinding掃除、雨と他サービス世代の独立を回帰テスト。
-- RainAlertWorkerが呼ぶ本番`executeRainRefresh`をDataStore-backed testから直接実行し、9要求で8 fetch + 1 fresh、10要求で8 fetch + 2 deferred、正常結果保存とmarker終了、transient失敗からretry・成功後のWidget投影回復を確認。部分失敗は一時失敗、成功、恒久失敗の3keyを使い、retryで一時失敗keyだけを取得することを確認。
-- 共通rain requestの生成revisionがWorker scope matcherで一致し、古いrevisionは不一致になることを同じproduction helper経由でテスト。設定変更後の古いbinding拒否・掃除、64個別owner+共通owner用65件cache容量、partial manual request progress、雨専用世代の独立も回帰テスト。
-- `git diff --check`と`git diff --cached --check`成功。Widget寸法/基本レイアウト定義とManifest/権限/依存/build設定への今回差分なしを確認。既存07A/07B報告は変更しない。
-- 独立レビュー（実装者とは別担当）は初回に共通雨scope revision不一致、deferredテストデータ誤り、65-owner容量境界を指摘。共通helper統一、テスト入力修正、cache record/binding上限65で解消。さらに旧revision binding蓄積とscope matcher未検証を指摘、書込み時binding pruneと生成/照合回帰テストを追加。最後に恒久失敗keyの再取得を指摘し、retryPendingのみをforce条件に変更した。最終レビューでは個別設定全件ON時に共通雨consumerを認識できない問題と、手動天気のdurable progressを指摘。共通実効設定のconsumer判定、保存済みowner進捗と未完了要求の再予約を追加し、再レビューで未解決P1/P2なし。
-- 作業基準tree `ec8bfdfd2281058a44ebf404c64f6fcd5fae0aee`と各候補blobを照合し、登録差分は07Cの製品/テストファイルと新規07C文書に限定する。
+- Workerに接続された実天気処理`executeWeatherRefresh`と実雨処理`executeRainRefresh`をDataStore-backed testから実行。manual queue、scope、fake target/fetch、cache save、Widget投影、retry状態、終端を同じ本番関数で検証した。
+- 天気17地域は1回目に16地域を取得し、残り1件を手動queueに保持。次のclaimで残り1地域を取得・保存・表示してqueueを終端。雨は上限8地域の処理後にdeferred ownerを次のWorkManager要求へ渡す。
+- 64個別ownerとcommon ownerのcache枠、WorkManager Dataサイズ、同一request keyのfetch共有、Current+Fixed同一keyでpermissionがCurrent需要だけを止めるケースを回帰確認。
+- 現行Widget寸法、基本レイアウト、既存機能・設定、Manifest、権限、依存、version、署名は変更しない。
 
-## 未実施範囲・リスク
+## D — 検証結果
 
-Gradle実task、Lint、APK/署名、実WorkManager scheduler/Worker invocation、Glance実機表示、Android端末/emulator、Geocoder実挙動、実Yahoo/Open-Meteo通信と契約quotaは対象外。主要雨実行関数はWorkerと共有する本番関数だが、テストからWorkManager自体は起動していない。Fake取得器は外部サービス・実端末の挙動を保証しない。`renewal/develop`に`.github/workflows` directoryがないことを確認。Actionsは起動しない。
+- Cloud環境の既存JDK 17、SDK 35 stub、ロック済み・キャッシュ済み依存/compiler pluginsを利用し、以下を実行。Gradle task/APK buildではない。
 
-## モデルと環境
+  ```sh
+  JAVA_HOME=/workspace/.ywidget-tools/jdk-17 \
+  GRADLE_USER_HOME=/workspace/.ywidget-tools/gradle-home \
+  ./tools/compile-batch04-android-sources.sh
+  ```
 
-実行環境からメインモデル名・推論強度を確認できないため、GPT-6 Lunaの実使用は断定しない。独立レビュー担当のモデル名も確認できない場合は同様に記録する。GitHub Actionsを起動しない。
+- **結果:** exit code 0、core 11ソース・Android依存製品20ソースをコンパイル。33 test classes / 334 testsが全件成功。最終実行前に新しい結合テストが表示期限を過去固定値で評価していた前提を修正し、再実行で成功を確認した。
+- 主な統合テスト: `rainWorkerProductionPipelineClassifiesFreshDueDeferredAndPersistsSuccessfulResults`, `rainWorkerProductionPipelineDefersOverCapWithoutMarkingFailures`, `rainWorkerCancellationClearsOnlyItsOwnedRefreshMarkers`, `rainWorkerProductionPipelinePersistsDisplaysRetriesAndClearsRetryAfterSuccess`, `manualRainRetryRefetchesOnlyKeysWithPersistedTransientFailure`, `explicitPersonalRainOverridesEqualToCommonProjectCommonBinding`, `productionWeatherPipelinePersistsManualRetryProjectsResultAndTerminatesRequest`, `productionWeatherPipelineDefersSeventeenthManualRegionUntilContinuation`。
+- 天気結合テストは一時エラー表示・refresh marker終了・retry解放後に、実Worker関数を再度呼び、成功結果をcacheへ保存、個別Widget投影、error/retry解消、手動要求完了、`finishRefreshIfGeneration`の成功まで確認する。17地域テストではfetch回数16→17、未処理要求数1→0を確認。
+- `git diff --check`と`git diff --cached --check`成功。最終差分はBatch 07Cの実装・回帰試験・本報告書/検証計画に限定し、Widget layout・Manifest・build/dependency設定の差分なし。
+
+## 独立レビュー
+
+- 実装者と別担当の独立レビューで、共通と同じ明示rain overrideのprojection不整合をP2として発見。`commonRainOwner`/`individualRainOverride`を実効fingerprint比較に統一し、該当DataStoreテストを追加。
+- 修正差分の限定再レビューで、未解決P1/P2なし。レビュー担当はテストを実行していないため、実際の検証根拠は上記JVM suite。
+- 初回に引き継いだ候補報告は322 testsとしていたが、今回の再実行では6件の失敗も見つかった。手動requestのstyle revision再同期、weather fingerprintの終端クリア、common rain projectionを修正し、テスト前提を合わせて最終334件を再実行した。古い報告値を今回の結果として流用していない。
+
+## 未実施範囲・残存リスク
+
+- 実WorkManager scheduler / Android Worker起動、実端末・emulator・Glance表示、Gradle全task、Lint、APK・署名、Geocoder実挙動、実Yahoo/Open-Meteo通信・API quotaは未実施。WorkManager `APPEND_OR_REPLACE`自体を実端末で実行したとは扱わない。Worker共有本番実行関数と永続DataStore、queue境界をJVMで確認した。
+- Fake fetch/targetは外部サービス、位置permission、端末schedulerの実挙動を保証しない。`.github/workflows`の対象branch上の有無とActions履歴は登録後に再確認する。Actionsは起動しない。
+
+## モデル・環境
+
+- 実行環境からメインモデル名・推論強度を確認できないため、GPT-6 Luna使用実績は断定しない。独立レビュー担当のモデル名も確認できていない。モデルのトークン消費量は取得できない。

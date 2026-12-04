@@ -1,6 +1,7 @@
 package com.tksapec.ywidget.work
 
 import androidx.work.ExistingWorkPolicy
+import androidx.work.Data
 import com.tksapec.ywidget.data.NewsItem
 import com.tksapec.ywidget.data.REFRESH_ACTIVE_TIMEOUT_MILLIS
 import com.tksapec.ywidget.data.RefreshResult
@@ -19,6 +20,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RefreshWorkerPolicyTest {
+    @Test
+    fun sixtyFourManualRainScopesStayWithinWorkManagerDataLimit() {
+        val ids = (0 until 64).map { "00000000-0000-0000-0000-${it.toString().padStart(12, '0')}" }.toTypedArray()
+        val scopes = (1..64).map { id ->
+            "$id|${"a".repeat(64)}|${Long.MAX_VALUE}"
+        }.toTypedArray()
+        val bytes = Data.Builder()
+            .putStringArray("rain_request_scopes", scopes.map { it as String? }.toTypedArray())
+            .putStringArray("rain_manual_request_ids", ids.map { it as String? }.toTypedArray())
+            .build()
+            .toByteArray()
+        assertTrue(bytes.size < 10 * 1024)
+    }
+
     @Test
     fun manualWeatherProgressCompletesOnlyDurableTerminalOwners() {
         assertEquals(

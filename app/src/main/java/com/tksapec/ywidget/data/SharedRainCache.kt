@@ -15,6 +15,7 @@ data class SharedRainRecord(
     val rainfallMmPerHour: Double? = null,
     val nearbyOnly: Boolean = false,
     val updatedAtMillis: Long = 0L,
+    val lastAttemptAtMillis: Long = 0L,
     val lastError: String? = null,
     val retryPending: Boolean = false,
     val refreshing: Boolean = false,
@@ -85,7 +86,7 @@ internal fun isValidSharedRainCache(envelope: SharedRainCacheEnvelope): Boolean 
         envelope.bindings.map { Triple(it.appWidgetId, it.incarnation, it.configRevision) }.distinct().size != envelope.bindings.size) return false
     if (envelope.records.any { record ->
             !isOpaqueRainKey(record.requestKey) || RainAlertLevel.entries.none { it.name == record.level } ||
-                record.updatedAtMillis < 0L || record.minutesUntilRain?.let { it !in 0..180 } == true ||
+                record.updatedAtMillis < 0L || record.lastAttemptAtMillis < 0L || record.minutesUntilRain?.let { it !in 0..180 } == true ||
                 record.rainAtMillis?.let { it < 0L } == true ||
                 record.rainfallMmPerHour?.let { !it.isFinite() || it !in 0.0..500.0 } == true ||
                 record.refreshGeneration?.let { it < 0L } == true ||

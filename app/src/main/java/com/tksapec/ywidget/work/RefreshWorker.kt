@@ -108,13 +108,14 @@ class RefreshWorker(
         }
         val manualRequests = preferences.claimPendingManualRefreshRequests(expectedGeneration, liveIds)
         val manualRequestIds = manualRequests.mapTo(mutableSetOf()) { it.requestId }
+        val scheduledRainRequestIds = mutableSetOf<String>()
         var manualProgressed = false
         val manualInvocation = inputData.getBoolean(MANUAL_REQUEST_INPUT_KEY, false)
         if (manualInvocation && manualRequests.isEmpty()) {
             preferences.clearRefreshQueuedIfGeneration(expectedGeneration)
             return Result.success()
         }
-        val manualRainRequests = manualRequests.filter { it.rainAlert }
+        val manualRainRequests = manualRequests.filter { it.rainAlert && !it.rainAlertScheduled }
         if (manualRainRequests.isNotEmpty()) {
             try {
                 val enqueued = RainAlertWorker.enqueueManualRequests(applicationContext, manualRainRequests)
@@ -122,13 +123,14 @@ class RefreshWorker(
                 check(preferences.markManualRainRequestsScheduled(
                     manualRainRequests.mapTo(mutableSetOf()) { it.requestId }, expectedGeneration,
                 )) { "手動雨予報要求の状態を保存できません" }
+                scheduledRainRequestIds += manualRainRequests.map { it.requestId }
                 manualProgressed = true
             } catch (error: CancellationException) {
                 preferences.releaseManualRefreshRequests(manualRequestIds, expectedGeneration)
                 throw error
             } catch (error: Exception) {
                 preferences.releaseManualRefreshRequests(manualRequestIds, expectedGeneration)
-                return Result.retry()
+                return if (shouldRetryTransientFailure(true, runAttemptCount)) Result.retry() else Result.failure()
             }
         }
         val baseRequestPlan = planRefreshRequests(
@@ -161,7 +163,8 @@ class RefreshWorker(
             weather = baseRequestPlan.weather || manualRequests.any { it.weather } || scopedWeatherDue,
         )
         if (!requestPlan.hasRequests) {
-            preferences.acknowledgeManualRefreshRequests(manualRequestIds, expectedGeneration)
+            preferences.acknowledgeManualRefreshRequests(manualRequestIds - scheduledRainRequestIds, expectedGeneration)
+            preferences.settleManualRefreshRequests(scheduledRainRequestIds, expectedGeneration)
             if (runAttemptCount > 0 && initialSettings.hasInterruptedRefreshAttempt()) {
                 preferences.finishRefreshIfGeneration(
                     expectedGeneration = expectedGeneration,
@@ -325,7 +328,7 @@ class RefreshWorker(
                     failedServiceCount += outcome.failureCount
                     retryWeather = outcome.retry
                     val completedManualWeatherIds = manualRequests.filter { request ->
-                        request.weather && manualRequestOwnerToken(request) in outcome.completedOwnerTokens
+                        request.weather && request.requestId in outcome.completedManualRequestIds
                     }.mapTo(mutableSetOf()) { it.requestId }
                     check(preferences.completeManualRefreshProgress(
                         requestIds = manualRequestIds,
@@ -491,219 +494,25 @@ class RefreshWorker(
         dueOnly: Boolean,
         expectedGeneration: Long,
         runAttemptCount: Int,
-    ): WeatherRefreshSummary {
-        val now = System.currentTimeMillis()
-        val settingsById = liveWidgetIds.sorted().associateWith { id -> preferences.currentSettingsForWidget(id) }
-        val forcedManual = manualRequests.filter { it.weather }
-        val requirements = mutableListOf<Pair<Int?, WidgetSettings>>()
-        if (manualInvocation) {
-            if (forcedManual.any { it.appWidgetId == null }) requirements += null to preferences.currentSettings()
-            forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
-        } else if (targetWidgetId > 0) {
-            settingsById[targetWidgetId]?.let { requirements += targetWidgetId to it }
-            if (forcedManual.any { it.appWidgetId == null }) requirements += null to preferences.currentSettings()
-            forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
-        } else {
-            settingsById.forEach { (id, settings) -> requirements += id to settings }
-            if (forcedManual.any { it.appWidgetId == null }) requirements += null to preferences.currentSettings()
-            forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
-        }
-        val distinct = requirements.map { (id, settings) ->
-            val ownerId = id.takeIf { settings.personalizationEnabled }
-            val incarnation = settings.widgetInstanceIncarnation.takeIf { ownerId != null }
-            val revision = settings.widgetConfigRevision.takeIf { ownerId != null }
-                ?: preferences.effectiveCommonWeatherRevision(settings)
-            val token = if (ownerId == null) "common" else "widget:$ownerId:$incarnation:$revision"
-            val manuallyRequested = forcedManual.any { manualRequestOwnerToken(it) == token }
-            WeatherOwnerRequirement(
-                token = token,
-                appWidgetId = ownerId,
-                incarnation = incarnation,
-                revision = revision,
-                settings = settings,
-                bindingFingerprint = preferences.effectiveWeatherSettingsFingerprint(settings),
-                force = manualInvocation || manuallyRequested || targetWidgetId > 0 || !dueOnly,
-            )
-        }.distinctBy { it.token }.filter { requirement ->
-            requirement.settings.weatherEnabled && requirement.settings.weatherLocationMode != WeatherLocationMode.Disabled
-        }
-        // Resolve all consumers so a longer-interval owner can bind to data fetched
-        // for a shorter-interval owner at the same real location.
-        val candidates = distinct
-        if (candidates.isEmpty()) return WeatherRefreshSummary()
-
-        val cacheRead = preferences.currentSharedWeatherCache()
-        if (!cacheRead.writable) return WeatherRefreshSummary(failureCount = 1)
-        val oldResults = cacheRead.envelope.results.associateBy { it.requestKey }
-        val resolved = mutableListOf<ResolvedWeatherRequirement>()
-        val unresolvedBindings = mutableListOf<SharedWeatherBinding>()
-        var currentTarget: WeatherTarget? = null
-        val fixedTargets = mutableMapOf<String, WeatherTarget>()
-        var resolutionFailures = 0
-        var retry = false
-        val retryOwnerTokens = mutableSetOf<String>()
-        val completedOwnerTokens = mutableSetOf<String>()
-
-        for (requirement in candidates) {
-            try {
-                val target = when (requirement.settings.weatherLocationMode) {
-                    WeatherLocationMode.Current -> {
-                        if (!hasLocationPermission()) throw SecurityException(LOCATION_PERMISSION_DENIED_MESSAGE)
-                        currentTarget ?: resolveWeatherTarget(requirement.settings, preferences, expectedGeneration).also { currentTarget = it }
-                    }
-                    WeatherLocationMode.Fixed -> {
-                        val queryKey = normalizeGeocodeQuery(requirement.settings.fixedLocationQuery)
-                        fixedTargets[queryKey] ?: resolveWeatherTarget(requirement.settings, preferences, expectedGeneration)
-                            .also { fixedTargets[queryKey] = it }
-                    }
-                    WeatherLocationMode.Disabled -> continue
-                }
-                val key = weatherRequestKey(target.latitude, target.longitude)
-                val previous = projectSharedWeather(cacheRead.envelope, requirement.appWidgetId, requirement.incarnation, requirement.revision, now)
-                val fetchedAt = oldResults[key]?.fetchedAtMillis ?: previous?.updatedAtMillis ?: 0L
-                resolved += ResolvedWeatherRequirement(requirement, key, target, fetchedAt)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                val transient = isTransientFailure(error)
-                val shouldRetry = transient && shouldRetryTransientFailure(true, runAttemptCount)
-                retry = retry || transient
-                if (shouldRetry) retryOwnerTokens += requirement.token else completedOwnerTokens += requirement.token
-                resolutionFailures++
-                unresolvedBindings += SharedWeatherBinding(
-                    appWidgetId = requirement.appWidgetId,
-                    incarnation = requirement.incarnation,
-                    configRevision = requirement.revision,
-                    requestKey = null,
-                    locationLabel = null,
-                    unresolvedError = userFacingWeatherErrorMessage(error),
-                    retryPending = shouldRetry,
-                )
-            }
-        }
-
-        val demands = resolved.map { item ->
-            WeatherFetchDemand(
-                ownerToken = item.requirement.token,
-                requestKey = item.requestKey,
-                latitude = item.target.latitude,
-                longitude = item.target.longitude,
-                intervalMinutes = item.requirement.settings.updateIntervalMinutes,
-                lastFetchedAtMillis = item.lastFetchedAtMillis,
-                force = item.requirement.force,
-            )
-        }
-        val ownerByToken = resolved.associateBy { it.requirement.token }
-        val outcomeList = SharedWeatherAcquisitionCoordinator().fetchDue(demands, now) { latitude, longitude ->
-            val key = weatherRequestKey(latitude, longitude)
-            val group = resolved.filter { it.requestKey == key }
-            if (group.any { it.requirement.settings.weatherLocationMode == WeatherLocationMode.Current } &&
-                group.none { it.requirement.settings.weatherLocationMode == WeatherLocationMode.Fixed } &&
-                !hasLocationPermission()) {
-                throw SecurityException(LOCATION_PERMISSION_DENIED_MESSAGE)
-            }
-            val old = oldResults[key] ?: SharedWeatherResultRecord(key)
-            val marked = old.copy(refreshing = true, refreshGeneration = expectedGeneration)
-            val markedBindings = group.map { item ->
-                SharedWeatherBinding(
-                    appWidgetId = item.requirement.appWidgetId,
-                    incarnation = item.requirement.incarnation,
-                    configRevision = item.requirement.revision,
-                    requestKey = key,
-                    locationLabel = item.target.label,
-                effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
-                    refreshing = true,
-                    refreshGeneration = expectedGeneration,
-                )
-            }
-            if (!preferences.saveSharedWeatherCache(listOf(marked), markedBindings, expectedGeneration)) {
-                throw CancellationException("Weather refresh generation changed")
-            }
+    ): WeatherRefreshSummary = executeWeatherRefresh(
+        preferences = preferences,
+        liveWidgetIds = liveWidgetIds,
+        targetWidgetId = targetWidgetId,
+        manualRequests = manualRequests,
+        manualInvocation = manualInvocation,
+        dueOnly = dueOnly,
+        expectedGeneration = expectedGeneration,
+        runAttemptCount = runAttemptCount,
+        nowMillis = System.currentTimeMillis(),
+        hasLocationPermission = ::hasLocationPermission,
+        resolveTarget = { settings, generation -> resolveWeatherTarget(settings, preferences, generation) },
+        fetchWeather = { latitude, longitude ->
             kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
                 WeatherClient().fetch(latitude, longitude)
             }
-        }
-
-        val updatedResults = mutableMapOf<String, SharedWeatherResultRecord>()
-        val updatedBindings = unresolvedBindings.toMutableList()
-        var successful = 0
-        var failed = resolutionFailures
-        for (outcome in outcomeList) {
-            val owners = outcome.owners.mapNotNull(ownerByToken::get)
-            if (outcome.value != null) {
-                val weather = outcome.value
-                completedOwnerTokens += outcome.owners
-                updatedResults[outcome.requestKey] = SharedWeatherResultRecord(
-                    requestKey = outcome.requestKey,
-                    code = weather.code,
-                    temperatureCelsius = weather.temperatureCelsius,
-                    validAtMillis = weather.validAtMillis,
-                    fetchedAtMillis = System.currentTimeMillis(),
-                )
-                owners.forEach { item ->
-                    updatedBindings += SharedWeatherBinding(
-                        appWidgetId = item.requirement.appWidgetId,
-                        incarnation = item.requirement.incarnation,
-                        configRevision = item.requirement.revision,
-                        requestKey = item.requestKey,
-                        locationLabel = item.target.label,
-                        effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
-                    )
-                }
-                successful++
-            } else {
-                val error = outcome.failure ?: IllegalStateException("Weather request did not complete")
-                val transient = isTransientFailure(error)
-                val shouldRetry = transient && shouldRetryTransientFailure(true, runAttemptCount)
-                retry = retry || transient
-                if (shouldRetry) retryOwnerTokens += outcome.owners else completedOwnerTokens += outcome.owners
-                val previous = oldResults[outcome.requestKey] ?: SharedWeatherResultRecord(outcome.requestKey)
-                updatedResults[outcome.requestKey] = previous.copy(
-                    lastError = userFacingWeatherErrorMessage(error),
-                    retryPending = shouldRetry,
-                    refreshing = false,
-                    refreshGeneration = null,
-                )
-                owners.forEach { item ->
-                    updatedBindings += SharedWeatherBinding(
-                        appWidgetId = item.requirement.appWidgetId,
-                        incarnation = item.requirement.incarnation,
-                        configRevision = item.requirement.revision,
-                        requestKey = item.requestKey,
-                        locationLabel = item.target.label,
-                        effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
-                        retryPending = shouldRetry,
-                    )
-                }
-                failed++
-            }
-        }
-        val fetchedKeys = outcomeList.mapTo(mutableSetOf()) { it.requestKey }
-        resolved.filter { it.requestKey !in fetchedKeys }.forEach { item ->
-            val previousBinding = cacheRead.envelope.bindings.firstOrNull {
-                it.appWidgetId == item.requirement.appWidgetId &&
-                    it.incarnation == item.requirement.incarnation &&
-                    it.configRevision == item.requirement.revision
-            }
-            updatedBindings += SharedWeatherBinding(
-                appWidgetId = item.requirement.appWidgetId,
-                incarnation = item.requirement.incarnation,
-                configRevision = item.requirement.revision,
-                requestKey = item.requestKey,
-                locationLabel = item.target.label,
-                effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
-                retryPending = previousBinding?.retryPending ?: false,
-            )
-        }
-        val saved = preferences.saveSharedWeatherCache(updatedResults.values.toList(), updatedBindings, expectedGeneration)
-        if (!saved && preferences.currentSettings().refreshGeneration == expectedGeneration) failed++
-        return WeatherRefreshSummary(
-            successCount = successful,
-            failureCount = failed,
-            retry = retry,
-            completedOwnerTokens = completedWeatherOwnersForManualProgress(completedOwnerTokens, retryOwnerTokens, saved),
-        )
-    }
+        },
+        isTransientFailure = ::isTransientFailure,
+    )
 
     private fun hasLocationPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -1245,6 +1054,255 @@ private data class WeatherOwnerRequirement(
     val force: Boolean,
 )
 
+
+internal suspend fun executeWeatherRefresh(
+    preferences: WidgetPreferences,
+    liveWidgetIds: Set<Int>,
+    targetWidgetId: Int,
+    manualRequests: List<com.tksapec.ywidget.data.ManualRefreshRequest>,
+    manualInvocation: Boolean,
+    dueOnly: Boolean,
+    expectedGeneration: Long,
+    runAttemptCount: Int,
+    nowMillis: Long,
+    hasLocationPermission: () -> Boolean,
+    resolveTarget: suspend (WidgetSettings, Long) -> WeatherTarget,
+    fetchWeather: suspend (Double, Double) -> com.tksapec.ywidget.network.CurrentWeather,
+    isTransientFailure: (Throwable) -> Boolean,
+    fetchCompletedAtMillis: () -> Long = System::currentTimeMillis,
+): WeatherRefreshSummary {
+
+    val now = nowMillis
+    val settingsById = liveWidgetIds.sorted().associateWith { id -> preferences.currentSettingsForWidget(id) }
+    val forcedManual = manualRequests.filter { it.weather }
+    val requirements = mutableListOf<Pair<Int?, WidgetSettings>>()
+    if (manualInvocation) {
+        if (forcedManual.any { it.appWidgetId == null }) requirements += null to preferences.currentSettings()
+        forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
+    } else if (targetWidgetId > 0) {
+        settingsById[targetWidgetId]?.let { requirements += targetWidgetId to it }
+        if (forcedManual.any { it.appWidgetId == null }) requirements += null to preferences.currentSettings()
+        forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
+    } else {
+        settingsById.forEach { (id, settings) -> requirements += id to settings }
+        if (forcedManual.any { it.appWidgetId == null }) requirements += null to preferences.currentSettings()
+        forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
+    }
+    val distinct = requirements.map { (id, settings) ->
+        val ownerId = id.takeIf { settings.personalizationEnabled }
+        val incarnation = settings.widgetInstanceIncarnation.takeIf { ownerId != null }
+        val revision = settings.widgetConfigRevision.takeIf { ownerId != null }
+            ?: preferences.effectiveCommonWeatherRevision(settings)
+        val token = if (ownerId == null) "common" else "widget:$ownerId:$incarnation"
+        val manuallyRequested = forcedManual.any { request ->
+            manualRequestOwnerToken(request, request.appWidgetId?.let(settingsById::get)) == token
+        }
+        WeatherOwnerRequirement(
+            token = token,
+            appWidgetId = ownerId,
+            incarnation = incarnation,
+            revision = revision,
+            settings = settings,
+            bindingFingerprint = preferences.effectiveWeatherSettingsFingerprint(settings),
+            force = manualInvocation || manuallyRequested || targetWidgetId > 0 || !dueOnly,
+        )
+    }.distinctBy { it.token }.filter { requirement ->
+        requirement.settings.weatherEnabled && requirement.settings.weatherLocationMode != WeatherLocationMode.Disabled
+    }
+    // Resolve all consumers so a longer-interval owner can bind to data fetched
+    // for a shorter-interval owner at the same real location.
+    val candidates = distinct
+    if (candidates.isEmpty()) return WeatherRefreshSummary()
+
+    val cacheRead = preferences.currentSharedWeatherCache()
+    if (!cacheRead.writable) return WeatherRefreshSummary(failureCount = 1)
+    val oldResults = cacheRead.envelope.results.associateBy { it.requestKey }
+    val resolved = mutableListOf<ResolvedWeatherRequirement>()
+    val unresolvedBindings = mutableListOf<SharedWeatherBinding>()
+    var currentTarget: WeatherTarget? = null
+    val fixedTargets = mutableMapOf<String, WeatherTarget>()
+    var resolutionFailures = 0
+    var retry = false
+    val retryOwnerTokens = mutableSetOf<String>()
+    val completedOwnerTokens = mutableSetOf<String>()
+
+    for (requirement in candidates) {
+        try {
+            val target = when (requirement.settings.weatherLocationMode) {
+                WeatherLocationMode.Current -> {
+                    if (!hasLocationPermission()) throw SecurityException(LOCATION_PERMISSION_DENIED_MESSAGE)
+                    currentTarget ?: resolveTarget(requirement.settings, expectedGeneration).also { currentTarget = it }
+                }
+                WeatherLocationMode.Fixed -> {
+                    val queryKey = normalizeGeocodeQuery(requirement.settings.fixedLocationQuery)
+                    fixedTargets[queryKey] ?: resolveTarget(requirement.settings, expectedGeneration)
+                        .also { fixedTargets[queryKey] = it }
+                }
+                WeatherLocationMode.Disabled -> continue
+            }
+            val key = weatherRequestKey(target.latitude, target.longitude)
+            val previous = projectSharedWeather(cacheRead.envelope, requirement.appWidgetId, requirement.incarnation, requirement.revision, now)
+            val fetchedAt = oldResults[key]?.fetchedAtMillis ?: previous?.updatedAtMillis ?: 0L
+            resolved += ResolvedWeatherRequirement(requirement, key, target, fetchedAt)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            val transient = isTransientFailure(error)
+            val shouldRetry = transient && shouldRetryTransientFailure(true, runAttemptCount)
+            retry = retry || transient
+            if (shouldRetry) retryOwnerTokens += requirement.token else completedOwnerTokens += requirement.token
+            resolutionFailures++
+            unresolvedBindings += SharedWeatherBinding(
+                appWidgetId = requirement.appWidgetId,
+                incarnation = requirement.incarnation,
+                configRevision = requirement.revision,
+                requestKey = null,
+                locationLabel = null,
+                unresolvedError = userFacingWeatherErrorMessage(error),
+                retryPending = shouldRetry,
+            )
+        }
+    }
+
+    val demands = resolved.map { item ->
+        WeatherFetchDemand(
+            ownerToken = item.requirement.token,
+            requestKey = item.requestKey,
+            latitude = item.target.latitude,
+            longitude = item.target.longitude,
+            intervalMinutes = item.requirement.settings.updateIntervalMinutes,
+            lastFetchedAtMillis = item.lastFetchedAtMillis,
+            force = item.requirement.force,
+        )
+    }
+    val ownerByToken = resolved.associateBy { it.requirement.token }
+    val outcomeList = try {
+        SharedWeatherAcquisitionCoordinator().fetchDue(demands, now) { latitude, longitude ->
+            val key = weatherRequestKey(latitude, longitude)
+            val group = resolved.filter { it.requestKey == key }
+            if (group.any { it.requirement.settings.weatherLocationMode == WeatherLocationMode.Current } &&
+                group.none { it.requirement.settings.weatherLocationMode == WeatherLocationMode.Fixed } &&
+                !hasLocationPermission()) {
+                throw SecurityException(LOCATION_PERMISSION_DENIED_MESSAGE)
+            }
+            val old = oldResults[key] ?: SharedWeatherResultRecord(key)
+            val marked = old.copy(refreshing = true, refreshGeneration = expectedGeneration)
+            val markedBindings = group.map { item ->
+                SharedWeatherBinding(
+                    appWidgetId = item.requirement.appWidgetId,
+                    incarnation = item.requirement.incarnation,
+                    configRevision = item.requirement.revision,
+                    requestKey = key,
+                    locationLabel = item.target.label,
+                    effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
+                    refreshing = true,
+                    refreshGeneration = expectedGeneration,
+                )
+            }
+            if (!preferences.saveSharedWeatherCache(listOf(marked), markedBindings, expectedGeneration)) {
+                throw CancellationException("Weather refresh generation changed")
+            }
+            fetchWeather(latitude, longitude)
+        }
+    } catch (error: CancellationException) {
+        preferences.clearSharedWeatherRefreshing(expectedGeneration)
+        throw error
+    } catch (error: Exception) {
+        preferences.clearSharedWeatherRefreshing(expectedGeneration)
+        throw error
+    }
+
+    val updatedResults = mutableMapOf<String, SharedWeatherResultRecord>()
+    val updatedBindings = unresolvedBindings.toMutableList()
+    var successful = 0
+    var failed = resolutionFailures
+    for (outcome in outcomeList) {
+        val owners = outcome.owners.mapNotNull(ownerByToken::get)
+        if (outcome.value != null) {
+            val weather = outcome.value
+            completedOwnerTokens += outcome.owners
+            updatedResults[outcome.requestKey] = SharedWeatherResultRecord(
+                requestKey = outcome.requestKey,
+                code = weather.code,
+                temperatureCelsius = weather.temperatureCelsius,
+                validAtMillis = weather.validAtMillis,
+                fetchedAtMillis = fetchCompletedAtMillis(),
+            )
+            owners.forEach { item ->
+                updatedBindings += SharedWeatherBinding(
+                    appWidgetId = item.requirement.appWidgetId,
+                    incarnation = item.requirement.incarnation,
+                    configRevision = item.requirement.revision,
+                    requestKey = item.requestKey,
+                    locationLabel = item.target.label,
+                    effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
+                )
+            }
+            successful++
+        } else {
+            val error = outcome.failure ?: IllegalStateException("Weather request did not complete")
+            val transient = isTransientFailure(error)
+            val shouldRetry = transient && shouldRetryTransientFailure(true, runAttemptCount)
+            retry = retry || transient
+            if (shouldRetry) retryOwnerTokens += outcome.owners else completedOwnerTokens += outcome.owners
+            val previous = oldResults[outcome.requestKey] ?: SharedWeatherResultRecord(outcome.requestKey)
+            updatedResults[outcome.requestKey] = previous.copy(
+                lastError = userFacingWeatherErrorMessage(error),
+                retryPending = shouldRetry,
+                refreshing = false,
+                refreshGeneration = null,
+            )
+            owners.forEach { item ->
+                updatedBindings += SharedWeatherBinding(
+                    appWidgetId = item.requirement.appWidgetId,
+                    incarnation = item.requirement.incarnation,
+                    configRevision = item.requirement.revision,
+                    requestKey = item.requestKey,
+                    locationLabel = item.target.label,
+                    effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
+                    retryPending = shouldRetry,
+                )
+            }
+            failed++
+        }
+    }
+    val fetchedKeys = outcomeList.mapTo(mutableSetOf()) { it.requestKey }
+    resolved.filter { it.requestKey !in fetchedKeys }.forEach { item ->
+        val previousBinding = cacheRead.envelope.bindings.firstOrNull {
+            it.appWidgetId == item.requirement.appWidgetId &&
+                it.incarnation == item.requirement.incarnation &&
+                it.configRevision == item.requirement.revision
+        }
+        updatedBindings += SharedWeatherBinding(
+            appWidgetId = item.requirement.appWidgetId,
+            incarnation = item.requirement.incarnation,
+            configRevision = item.requirement.revision,
+            requestKey = item.requestKey,
+            locationLabel = item.target.label,
+            effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
+            retryPending = previousBinding?.retryPending ?: false,
+        )
+    }
+    val saved = preferences.saveSharedWeatherCache(updatedResults.values.toList(), updatedBindings, expectedGeneration)
+    if (!saved && preferences.currentSettings().refreshGeneration == expectedGeneration) {
+        failed++
+        preferences.clearSharedWeatherRefreshing(expectedGeneration)
+    }
+    val durableTerminalOwnerTokens = completedWeatherOwnersForManualProgress(
+        completedOwnerTokens, retryOwnerTokens, saved,
+    )
+    val completedManualRequestIds = forcedManual.filter { request ->
+        manualRequestOwnerToken(request, request.appWidgetId?.let(settingsById::get)) in durableTerminalOwnerTokens
+    }.mapTo(mutableSetOf()) { it.requestId }
+    return WeatherRefreshSummary(
+        successCount = successful,
+        failureCount = failed,
+        retry = retry,
+        completedOwnerTokens = durableTerminalOwnerTokens,
+        completedManualRequestIds = completedManualRequestIds,
+    )
+}
+
 private data class ResolvedWeatherRequirement(
     val requirement: WeatherOwnerRequirement,
     val requestKey: String,
@@ -1252,15 +1310,19 @@ private data class ResolvedWeatherRequirement(
     val lastFetchedAtMillis: Long,
 )
 
-private data class WeatherRefreshSummary(
+internal data class WeatherRefreshSummary(
     val successCount: Int = 0,
     val failureCount: Int = 0,
     val retry: Boolean = false,
     val completedOwnerTokens: Set<String> = emptySet(),
+    val completedManualRequestIds: Set<String> = emptySet(),
 )
 
-internal fun manualRequestOwnerToken(request: com.tksapec.ywidget.data.ManualRefreshRequest): String =
-    request.appWidgetId?.let { "widget:$it:${request.incarnation}:${request.configRevision}" } ?: "common"
+internal fun manualRequestOwnerToken(
+    request: com.tksapec.ywidget.data.ManualRefreshRequest,
+    settings: WidgetSettings? = null,
+): String = if (request.appWidgetId == null || settings?.personalizationEnabled != true) "common"
+else "widget:${request.appWidgetId}:${request.incarnation}"
 
 internal fun completedWeatherOwnersForManualProgress(
     terminalOwnerTokens: Set<String>,

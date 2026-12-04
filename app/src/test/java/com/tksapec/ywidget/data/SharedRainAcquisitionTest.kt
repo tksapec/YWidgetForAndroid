@@ -5,6 +5,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SharedRainAcquisitionTest {
+    @Test fun deferredRegionsAdvanceAheadOfRecentlyAttemptedKeys() {
+        val now = 60 * 60_000L
+        val initial = (0 until 10).map { n ->
+            val latitude = 10.0 + n
+            RainFetchDemand("owner-$n", rainRequestKey(latitude, 30.0), latitude, 30.0, 0L)
+        }
+        val coordinator = SharedRainAcquisitionCoordinator()
+        val first = coordinator.plan(initial, now)
+        assertEquals(8, first.due.map { it.requestKey }.distinct().size)
+        assertEquals(2, first.deferred.map { it.requestKey }.distinct().size)
+
+        val attemptedAt = initial.map { demand ->
+            if (demand.requestKey in first.due.map { it.requestKey }) demand.copy(lastFetchedAtMillis = now)
+            else demand
+        }
+        val second = coordinator.plan(attemptedAt, now + 1_000L)
+        assertEquals(first.deferred.map { it.requestKey }.toSet(), second.due.map { it.requestKey }.toSet())
+    }
+
     @Test fun sameRegionCoalescesAndDifferentRegionRemainsSeparate() = runBlocking {
         val calls = mutableListOf<Pair<Double, Double>>()
         val one = rainRequestKey(35.0, 139.0)

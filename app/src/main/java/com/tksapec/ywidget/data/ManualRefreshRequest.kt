@@ -17,6 +17,9 @@ data class ManualRefreshRequest(
     val force: Boolean,
     val createdAtMillis: Long,
     val claimedGeneration: Long? = null,
+    val rainScopeToken: String? = null,
+    val rainAlertScheduled: Boolean = false,
+    val weatherSettingsFingerprint: String? = null,
 )
 
 @Serializable
@@ -64,6 +67,9 @@ private fun isValidManualRefreshRequest(request: ManualRefreshRequest): Boolean 
         request.categoryNames.all { name -> NewsCategory.entries.any { it.name == name } } &&
         request.createdAtMillis >= 0L &&
         (request.claimedGeneration == null || request.claimedGeneration >= 0L) &&
+        (request.rainScopeToken == null || request.rainScopeToken.length in 1..128 && request.rainAlert) &&
+        (!request.rainAlertScheduled || request.rainAlert) &&
+        (request.weatherSettingsFingerprint == null || request.weatherSettingsFingerprint.length in 1..256 && request.weather) &&
         (request.categoryNames.isNotEmpty() || request.weather || request.rainAlert)
 
 private val queueJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
