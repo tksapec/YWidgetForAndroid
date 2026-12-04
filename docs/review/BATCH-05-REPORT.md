@@ -69,7 +69,8 @@ Model constraint: the user requested GPT-6 Luna as the default. This execution s
 
 ## Registration record
 
-- Commit: pending registration of the verified tree on `renewal/develop`; expected parent `6e775ede077d3f38b0b3f92d60209cb83db6e523`.
-- Final tree: pending remote verification. The local staged tree is `631b8d15ad3e8b71c5560b71bf7aa1e1d3c058c6`.
-- Changed paths: six production Kotlin files, five test files, the cache-manifest generator, this report, `BATCH-05-UI-DESIGN.md`, and `batch05-artifact-version-differences.txt`. Existing reports and provider metadata are unchanged.
-- Remote head and Actions history: pending post-registration read-only verification.
+- Commit: `648590bdaedb45f89bc2dbd4fc8d87f23dac4001`, parent `6e775ede077d3f38b0b3f92d60209cb83db6e523`, tree `5dd6ead6ffdad660945e1c52c4870394e9a8dc85`.
+- `renewal/develop` was updated from the expected SHA with a non-force ref update and then read back at the new commit. Its parent and tree match the values above.
+- The commit contains six production Kotlin files, five test files, the cache-manifest generator, this report, `BATCH-05-UI-DESIGN.md`, and `batch05-artifact-version-differences.txt`. The post-registration recursive tree confirms the existing BATCH-00 through BATCH-04 reports and provider metadata remain present/unchanged.
+- Post-registration Actions push-event query returned zero runs. The recursive tree has no `.github/workflows` paths. No workflow was started by this task.
+- ChatGPT review is pending. No PR was created.
