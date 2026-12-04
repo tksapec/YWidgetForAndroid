@@ -88,15 +88,25 @@ class MainActivity : ComponentActivity() {
     private val settingsOperationMutex = Mutex()
     private var latestCategoryOperationId = 0L
 
-    private suspend fun saveInstanceConfig(id: Int, transform: (UserWidgetConfig) -> UserWidgetConfig) {
+    private suspend fun saveInstanceConfig(
+        id: Int,
+        expected: WidgetSettings,
+        transform: (UserWidgetConfig) -> UserWidgetConfig,
+    ) {
         settingsOperationMutex.withLock {
             val current = preferences.currentSettingsForWidget(id)
+            check(current.widgetInstanceIncarnation == expected.widgetInstanceIncarnation &&
+                current.widgetConfigRevision == expected.widgetConfigRevision) { "設定対象が変更されました" }
             val incarnation = current.widgetInstanceIncarnation ?: error("個別設定が有効ではありません")
             val config = UserWidgetConfig(
                 selectedCategories = current.selectedCategories,
                 displayCount = current.displayCount,
                 displayStyle = current.displayStyle,
                 launcherAppSlots = current.launcherAppSlots,
+                weatherLocationModeOverride = current.weatherLocationModeOverride,
+                fixedLocationQueryOverride = current.fixedLocationQueryOverride,
+                rainAlertEnabledOverride = current.rainAlertEnabledOverride,
+                updateIntervalMinutesOverride = current.updateIntervalMinutesOverride,
             )
             val result = preferences.updateInstanceUserWidgetConfig(
                 id,
@@ -162,7 +172,9 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.padding(24.dp),
                             color = MaterialTheme.colorScheme.error,
                         )
-                        is SettingsLoadState.Loaded -> SettingsScreen(
+                        is SettingsLoadState.Loaded -> if (
+                            selectedWidgetId > 0 && state.settings.widgetInstanceId != selectedWidgetId
+                        ) Text("設定対象を切り替えています…", modifier = Modifier.padding(24.dp)) else SettingsScreen(
                         settings = state.settings,
                         widgetIds = widgetIds,
                         selectedWidgetId = selectedWidgetId,
@@ -170,28 +182,40 @@ class MainActivity : ComponentActivity() {
                         onPersonalizationChanged = { enabled ->
                             val id = selectedWidgetId
                             lifecycleScope.launch {
-                                val result = settingsOperationMutex.withLock {
-                                    val current = preferences.currentSettingsForWidget(id)
-                                    preferences.setWidgetPersonalizationEnabled(
-                                        appWidgetId = id,
-                                        enabled = enabled,
-                                        expectedIncarnation = current.widgetInstanceIncarnation,
-                                        expectedRevision = current.widgetConfigRevision.takeIf { current.widgetInstanceIncarnation != null },
-                                    )
-                                }
-                                if (result is com.tksapec.ywidget.data.WidgetConfigMutationResult.Saved) {
-                                    settingsOperationMessage.value = if (enabled) "このウィジェットの個別設定を有効にしました" else "共通設定に戻しました。個別設定は保存されています"
-                                    safeUpdateAll(this@MainActivity)
-                                    if (enabled) {
-                                        try {
-                                            RefreshWorker.enqueueImmediateForWidget(this@MainActivity, id)
-                                        } catch (error: CancellationException) {
-                                            throw error
-                                        } catch (_: Exception) {
-                                            settingsOperationMessage.value = "個別設定は保存しましたが、ニュース更新を予約できませんでした"
+                                try {
+                                    val result = settingsOperationMutex.withLock {
+                                        val current = preferences.currentSettingsForWidget(id)
+                                        val liveIds = AppWidgetManager.getInstance(this@MainActivity)
+                                            .getAppWidgetIds(ComponentName(this@MainActivity, YWidgetReceiver::class.java))
+                                        if (current.widgetInstanceId != id || id !in liveIds) {
+                                            return@withLock com.tksapec.ywidget.data.WidgetConfigMutationResult.MissingRecord
                                         }
+                                        preferences.setWidgetPersonalizationEnabled(
+                                            appWidgetId = id,
+                                            enabled = enabled,
+                                            expectedIncarnation = current.widgetInstanceIncarnation,
+                                            expectedRevision = current.widgetConfigRevision.takeIf { current.widgetInstanceIncarnation != null },
+                                        )
                                     }
-                                } else settingsOperationMessage.value = "個別設定を保存できませんでした"
+                                    if (result is com.tksapec.ywidget.data.WidgetConfigMutationResult.Saved) {
+                                        settingsOperationMessage.value = if (enabled) "このウィジェットの個別設定を有効にしました" else "共通設定に戻しました。個別設定は保存されています"
+                                        safeUpdateAll(this@MainActivity)
+                                        if (enabled) {
+                                            try {
+                                                RefreshWorker.enqueueImmediateForWidget(this@MainActivity, id)
+                                            } catch (error: CancellationException) {
+                                                throw error
+                                            } catch (_: Exception) {
+                                                settingsOperationMessage.value = "個別設定は保存しましたが、ニュース更新を予約できませんでした"
+                                            }
+                                        }
+                                    } else settingsOperationMessage.value = "個別設定を保存できませんでした。設定対象を再読み込みしてください"
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    settingsOperationMessage.value = "個別設定を保存できませんでした"
+                                    android.util.Log.w("MainActivity", "Could not change widget personalization")
+                                }
                             }
                         },
                         operationMessageState = settingsOperationMessage,
@@ -203,7 +227,7 @@ class MainActivity : ComponentActivity() {
                                     settingsOperationMessage.value = "カテゴリ設定を保存しています…"
                                 }
                                 try {
-                                    if (targetWidgetId > 0) saveInstanceConfig(targetWidgetId) { it.copy(selectedCategories = categories) }
+                                    if (targetWidgetId > 0) saveInstanceConfig(targetWidgetId, state.settings) { it.copy(selectedCategories = categories) }
                                     else settingsOperationMutex.withLock { preferences.updateSelectedCategories(categories) }
                                 } catch (error: CancellationException) {
                                     report(false)
@@ -235,7 +259,7 @@ class MainActivity : ComponentActivity() {
                             lifecycleScope.launch {
                                 settingsOperationMessage.value = "表示件数を保存しています…"
                                 try {
-                                    if (targetWidgetId > 0) saveInstanceConfig(targetWidgetId) { it.copy(displayCount = count) }
+                                    if (targetWidgetId > 0) saveInstanceConfig(targetWidgetId, state.settings) { it.copy(displayCount = count) }
                                     else preferences.updateDisplayCount(count)
                                     settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
                                         "表示件数を保存しました"
@@ -255,7 +279,7 @@ class MainActivity : ComponentActivity() {
                             lifecycleScope.launch {
                                 settingsOperationMessage.value = "表示スタイルを保存しています…"
                                 try {
-                                    if (targetWidgetId > 0) saveInstanceConfig(targetWidgetId) { it.copy(displayStyle = style) }
+                                    if (targetWidgetId > 0) saveInstanceConfig(targetWidgetId, state.settings) { it.copy(displayStyle = style) }
                                     else preferences.updateDisplayStyle(style)
                                     settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
                                         "表示スタイルを保存しました"
@@ -271,11 +295,15 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onIntervalSelected = { minutes, report ->
+                            val targetWidgetId = selectedWidgetId
                             lifecycleScope.launch {
                                 try {
-                                    preferences.updateInterval(minutes)
+                                    if (targetWidgetId > 0) {
+                                        saveInstanceConfig(targetWidgetId, state.settings) { it.copy(updateIntervalMinutesOverride = minutes) }
+                                    } else if (minutes != null) preferences.updateInterval(minutes)
                                     if (this@MainActivity.hasPlacedWidgets()) {
                                         RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
+                                        if (targetWidgetId > 0) RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
                                         report("更新間隔を保存しました。実行時刻はAndroidの制約により前後します。")
                                     } else {
                                         report("更新間隔を保存しました。ウィジェット未配置のため定期更新は登録していません。")
@@ -288,14 +316,28 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onWeatherLocationModeSelected = { mode ->
+                            val targetWidgetId = selectedWidgetId
                             lifecycleScope.launch {
                                 settingsOperationMessage.value = "天気地域設定を保存しています…"
                                 try {
-                                    preferences.updateWeatherLocationMode(mode)
+                                    if (targetWidgetId > 0) {
+                                        saveInstanceConfig(targetWidgetId, state.settings) {
+                                            it.copy(
+                                                weatherLocationModeOverride = mode,
+                                                fixedLocationQueryOverride = if (mode == null) null else it.fixedLocationQueryOverride,
+                                            )
+                                        }
+                                        RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
+                                        RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
+                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                                        safeUpdateAll(this@MainActivity)
+                                    } else if (mode != null) preferences.updateWeatherLocationMode(mode)
                                     settingsOperationMessage.value = if (mode == WeatherLocationMode.Disabled) {
                                         RainAlertWorker.scheduleFromSettings(this@MainActivity)
                                         if (safeUpdateAll(this@MainActivity)) "天気表示を無効にしました"
                                         else "設定を保存しましたが、ウィジェット表示を更新できませんでした"
+                                    } else if (targetWidgetId > 0) {
+                                        "個別の天気地域を保存し、更新を予約しました"
                                     } else {
                                         enqueueImmediateRefresh() ?: "天気地域設定を保存しました"
                                     }
@@ -308,17 +350,26 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onRainAlertEnabledChanged = { enabled ->
+                            val targetWidgetId = selectedWidgetId
                             lifecycleScope.launch {
                                 settingsOperationMessage.value = "雨予報設定を保存しています…"
                                 try {
-                                    preferences.updateRainAlertEnabled(enabled)
-                                    if (enabled) {
-                                        RainAlertWorker.enqueueImmediateIfConfigured(this@MainActivity)
+                                    if (targetWidgetId > 0) {
+                                        saveInstanceConfig(targetWidgetId, state.settings) {
+                                            it.copy(rainAlertEnabledOverride = enabled)
+                                        }
+                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                                        if (enabled == true) RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
                                     } else {
-                                        RainAlertWorker.cancelAndAwait(this@MainActivity)
+                                        if (enabled != null) preferences.updateRainAlertEnabled(enabled)
+                                    }
+                                    if (targetWidgetId == 0 && enabled == true) {
+                                        RainAlertWorker.enqueueImmediateIfConfigured(this@MainActivity)
+                                    } else if (targetWidgetId == 0 && enabled == false) {
+                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
                                     }
                                     settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
-                                        if (enabled) "雨予報を有効にしました" else "雨予報を無効にしました"
+                                        if (enabled == true) "雨予報を有効にしました" else "雨予報を無効にしました"
                                     } else {
                                         "設定を保存しましたが、ウィジェット表示を更新できませんでした"
                                     }
@@ -331,15 +382,30 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onFixedLocationSaved = { query, report ->
+                            val targetWidgetId = selectedWidgetId
                             lifecycleScope.launch {
                                 var settingsSaved = false
                                 try {
-                                    if (!preferences.updateFixedLocationSettings(query)) {
+                                    if (query.isBlank()) {
+                                        report(FixedLocationSaveResult(saved = false, scheduled = false, rendered = false, message = "固定地域を入力してください"))
+                                        return@launch
+                                    }
+                                    if (targetWidgetId > 0) {
+                                        saveInstanceConfig(targetWidgetId, state.settings) {
+                                            it.copy(weatherLocationModeOverride = WeatherLocationMode.Fixed, fixedLocationQueryOverride = query.trim())
+                                        }
+                                        RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
+                                        RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
+                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                                        safeUpdateAll(this@MainActivity)
+                                    } else if (!preferences.updateFixedLocationSettings(query)) {
                                         report(FixedLocationSaveResult(saved = false, scheduled = false, rendered = false, message = "固定地域を入力してください"))
                                         return@launch
                                     }
                                     settingsSaved = true
-                                    val refreshOutcome = enqueueImmediateRefreshDetailed()
+                                    val refreshOutcome = if (targetWidgetId > 0) {
+                                        ImmediateRefreshOutcome(REFRESH_ENQUEUED_MESSAGE, true, safeUpdateAll(this@MainActivity))
+                                    } else enqueueImmediateRefreshDetailed()
                                     val message = when {
                                         refreshOutcome.message == REFRESH_ENQUEUED_MESSAGE && refreshOutcome.rendered -> "固定地域を保存し、更新を予約しました。"
                                         refreshOutcome.message == NO_WIDGETS_MESSAGE -> "固定地域を保存しました。ウィジェット未配置のため更新は予約していません。"
@@ -365,7 +431,7 @@ class MainActivity : ComponentActivity() {
                             lifecycleScope.launch {
                                 try {
                                     if (targetWidgetId > 0) {
-                                        saveInstanceConfig(targetWidgetId) { it.copy(launcherAppSlots = slots) }
+                                        saveInstanceConfig(targetWidgetId, state.settings) { it.copy(launcherAppSlots = slots) }
                                         if (!safeUpdateAll(this@MainActivity)) report("設定を保存しましたが、ウィジェット表示を更新できませんでした") else report(null)
                                     } else if (!preferences.updateLauncherAppSlots(slots)) {
                                         report("ランチャー設定を保存できませんでした")
@@ -449,22 +515,10 @@ class MainActivity : ComponentActivity() {
                 rendered = safeUpdateAll(this),
             )
         }
-        val rainScheduled = try {
-            RainAlertWorker.enqueueImmediateIfConfigured(this)
-            true
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            false
-        }
         val rendered = safeUpdateAll(this)
         return ImmediateRefreshOutcome(
-            message = when {
-                rainScheduled && rendered -> REFRESH_ENQUEUED_MESSAGE
-                rainScheduled -> "更新を予約しましたが、ウィジェット表示を更新できませんでした。"
-                rendered -> "ニュース・天気の更新を予約しましたが、雨予報の予約に失敗しました。"
-                else -> "ニュース・天気の更新を予約しましたが、雨予報とウィジェット表示の更新に失敗しました。"
-            },
+            message = if (rendered) REFRESH_ENQUEUED_MESSAGE
+                else "ニュース・天気・雨予報の更新を予約しましたが、ウィジェット表示を更新できませんでした。",
             scheduled = true,
             rendered = rendered,
         )
@@ -527,9 +581,9 @@ private fun SettingsScreen(
     onCategoriesChanged: (Set<NewsCategory>, Long, (Boolean) -> Unit) -> Unit,
     onDisplayCountSelected: (Int) -> Unit,
     onDisplayStyleSelected: (DisplayStyle) -> Unit,
-    onIntervalSelected: (Long, (String?) -> Unit) -> Unit,
-    onWeatherLocationModeSelected: (WeatherLocationMode) -> Unit,
-    onRainAlertEnabledChanged: (Boolean) -> Unit,
+    onIntervalSelected: (Long?, (String?) -> Unit) -> Unit,
+    onWeatherLocationModeSelected: (WeatherLocationMode?) -> Unit,
+    onRainAlertEnabledChanged: (Boolean?) -> Unit,
     onFixedLocationSaved: (String, (FixedLocationSaveResult) -> Unit) -> Unit,
     onLauncherAppSlotsChanged: (List<LauncherAppSlot>, (String?) -> Unit) -> Unit,
     onRefreshStateReset: () -> Unit,
@@ -560,6 +614,10 @@ private fun SettingsScreen(
     var fixedLocationSaveOperation by rememberSaveable { mutableStateOf(0L) }
     androidx.compose.runtime.LaunchedEffect(settings.fixedLocationQuery) {
         if (!fixedLocationEdited) fixedLocationInput = settings.fixedLocationQuery
+    }
+    androidx.compose.runtime.LaunchedEffect(selectedWidgetId) {
+        fixedLocationEdited = false
+        fixedLocationInput = settings.fixedLocationQuery
     }
     var operationMessage by operationMessageState
     var locationGranted by rememberSaveable {
@@ -630,8 +688,8 @@ private fun SettingsScreen(
                 Text("このウィジェットに個別設定を使う")
             }
             Text(
-                if (settings.personalizationEnabled) "ニュースカテゴリ・件数・スタイル・ランチャー設定はこのウィジェット専用です。天気、雨予報、更新間隔は全体共通です。"
-                else "個別設定を有効にすると、現在の共通設定を初期値としてこのウィジェット専用に保存します。天気、雨予報、更新間隔は全体共通です。",
+                if (settings.personalizationEnabled) "ニュース、天気、雨予報、更新間隔を項目ごとに個別設定できます。共通設定に戻した項目は共通値を継承します。"
+                else "個別設定を有効にすると、現在の共通設定を初期値としてこのウィジェット専用に保存します。",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -678,11 +736,22 @@ private fun SettingsScreen(
         SettingRow(label = "更新間隔") {
             IntervalMenu(
                 selected = settings.updateIntervalMinutes,
+                enabled = selectedWidgetId == 0 || settings.personalizationEnabled,
                 onSelected = { minutes ->
                     operationMessage = "更新間隔を保存しています…"
                     onIntervalSelected(minutes) { operationMessage = it }
                 },
             )
+        }
+        if (selectedWidgetId > 0 && settings.personalizationEnabled) {
+            Text(
+                if (settings.updateIntervalMinutesOverride == null) "共通値を継承中 (${settings.updateIntervalMinutes}分)"
+                else "個別値 (${settings.updateIntervalMinutes}分)",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (settings.updateIntervalMinutesOverride != null) {
+                OutlinedButton(onClick = { onIntervalSelected(null) { operationMessage = it } }) { Text("更新間隔を共通に戻す") }
+            }
         }
 
         if (canEditNewsWidgetSettings) {
@@ -704,8 +773,19 @@ private fun SettingsScreen(
             WeatherLocationSelector(
                 selected = settings.weatherLocationMode,
                 locationGranted = locationGranted,
+                enabled = selectedWidgetId == 0 || settings.personalizationEnabled,
                 onSelected = onWeatherLocationModeSelected,
             )
+            if (selectedWidgetId > 0 && settings.personalizationEnabled) {
+                Text(
+                    if (settings.weatherLocationModeOverride == null && settings.fixedLocationQueryOverride == null) "天気地域: 共通設定を継承中"
+                    else "天気地域: このウィジェットの個別設定",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (settings.weatherLocationModeOverride != null || settings.fixedLocationQueryOverride != null) {
+                    OutlinedButton(onClick = { onWeatherLocationModeSelected(null) }) { Text("天気地域を共通設定に戻す") }
+                }
+            }
             if (settings.weatherLocationMode == WeatherLocationMode.Current) {
                 Text(
                     text = "現在地は端末状態により取得できない場合があります。安定運用には固定地域をおすすめします。",
@@ -725,7 +805,7 @@ private fun SettingsScreen(
                         .heightIn(min = 48.dp)
                         .toggleable(
                             value = settings.rainAlertEnabled,
-                            enabled = settings.weatherLocationMode != WeatherLocationMode.Disabled,
+                            enabled = settings.weatherLocationMode != WeatherLocationMode.Disabled && (selectedWidgetId == 0 || settings.personalizationEnabled),
                             role = Role.Checkbox,
                             onValueChange = onRainAlertEnabledChanged,
                         ),
@@ -734,7 +814,7 @@ private fun SettingsScreen(
                     Checkbox(
                         checked = settings.rainAlertEnabled,
                         onCheckedChange = null,
-                        enabled = settings.weatherLocationMode != WeatherLocationMode.Disabled,
+                        enabled = settings.weatherLocationMode != WeatherLocationMode.Disabled && (selectedWidgetId == 0 || settings.personalizationEnabled),
                     )
                     Text(if (settings.rainAlertEnabled) "有効" else "無効")
                 }
@@ -747,6 +827,12 @@ private fun SettingsScreen(
                 },
                 style = MaterialTheme.typography.bodySmall,
             )
+            if (selectedWidgetId > 0 && settings.personalizationEnabled) {
+                Text(if (settings.rainAlertEnabledOverride == null) "雨予報: 共通設定を継承中" else "雨予報: このウィジェットの個別設定", style = MaterialTheme.typography.bodySmall)
+                if (settings.rainAlertEnabledOverride != null) {
+                    OutlinedButton(onClick = { onRainAlertEnabledChanged(null) }) { Text("雨予報を共通設定に戻す") }
+                }
+            }
         }
 
         SettingRow(label = "位置情報権限") {
@@ -767,6 +853,7 @@ private fun SettingsScreen(
         SettingBlock(label = "固定地域") {
             OutlinedTextField(
                 value = fixedLocationInput,
+                enabled = selectedWidgetId == 0 || settings.personalizationEnabled,
                 onValueChange = {
                     fixedLocationInput = it
                     fixedLocationEdited = true
@@ -776,6 +863,7 @@ private fun SettingsScreen(
                 label = { Text("例: 東京都新宿区") },
             )
             Button(
+                enabled = (selectedWidgetId == 0 || settings.personalizationEnabled) && fixedLocationInput.isNotBlank(),
                 onClick = {
                     operationMessage = "固定地域を保存しています…"
                     val requestId = ++fixedLocationSaveOperation
@@ -800,7 +888,6 @@ private fun SettingsScreen(
                         }
                     }
                 },
-                enabled = fixedLocationInput.isNotBlank(),
             ) {
                 Text("保存して更新")
             }
@@ -1088,18 +1175,19 @@ private fun updateLauncherAppSlot(
 private fun WeatherLocationSelector(
     selected: WeatherLocationMode,
     locationGranted: Boolean,
-    onSelected: (WeatherLocationMode) -> Unit,
+    enabled: Boolean,
+    onSelected: (WeatherLocationMode?) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         WeatherLocationMode.entries.forEach { mode ->
-            val enabled = mode != WeatherLocationMode.Current || locationGranted
+            val rowEnabled = enabled && (mode != WeatherLocationMode.Current || locationGranted)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
                     .selectable(
                         selected = selected == mode,
-                        enabled = enabled,
+                        enabled = rowEnabled,
                         role = Role.RadioButton,
                         onClick = { onSelected(mode) },
                     ),
@@ -1108,7 +1196,7 @@ private fun WeatherLocationSelector(
                 RadioButton(
                     selected = selected == mode,
                     onClick = null,
-                    enabled = enabled,
+                    enabled = rowEnabled,
                 )
                 Text(mode.label, modifier = Modifier.weight(1f))
             }
@@ -1196,6 +1284,7 @@ private fun CountMenu(
 @Composable
 private fun IntervalMenu(
     selected: Long,
+    enabled: Boolean = true,
     onSelected: (Long) -> Unit,
 ) {
     val intervals = listOf(
@@ -1207,7 +1296,7 @@ private fun IntervalMenu(
     val selectedLabel = intervals.firstOrNull { it.first == selected }?.second ?: "1時間"
     var expanded by remember { mutableStateOf(false) }
 
-    OutlinedButton(onClick = { expanded = true }) {
+    OutlinedButton(enabled = enabled, onClick = { expanded = true }) {
         Text(selectedLabel)
     }
     DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {

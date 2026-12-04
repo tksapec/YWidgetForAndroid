@@ -22,6 +22,327 @@ import org.junit.Test
 
 class WidgetPreferencesTest {
     @Test
+    fun generationReplacementClearsOldCategoryMarkerAndOldWorkerCannotClearNewOwner() = withPreferences { preferences ->
+        assertTrue(preferences.updateNewsCategoriesRefreshing(setOf(NewsCategory.Top), true, expectedGeneration = 0L))
+        assertTrue(preferences.currentNewsCategoryCache().envelope.records.single { it.categoryName == NewsCategory.Top.name }.refreshing)
+
+        val newGeneration = preferences.updateRefreshQueued(true)
+        assertEquals(1L, newGeneration)
+        val afterReplacement = preferences.currentNewsCategoryCache().envelope.records.associateBy { it.categoryName }
+        assertFalse(afterReplacement.getValue(NewsCategory.Top.name).refreshing)
+        assertNull(afterReplacement.getValue(NewsCategory.Top.name).refreshGeneration)
+
+        assertTrue(preferences.updateNewsCategoriesRefreshing(setOf(NewsCategory.World), true, newGeneration))
+        assertFalse(preferences.updateNewsCategoriesRefreshing(setOf(NewsCategory.World), false, expectedGeneration = 0L))
+        val afterStaleWorker = preferences.currentNewsCategoryCache().envelope.records.associateBy { it.categoryName }
+        assertTrue(afterStaleWorker.getValue(NewsCategory.World.name).refreshing)
+        assertEquals(newGeneration, afterStaleWorker.getValue(NewsCategory.World.name).refreshGeneration)
+
+        preferences.updateRefreshQueued(true)
+        val afterSecondReplacement = preferences.currentNewsCategoryCache().envelope.records.associateBy { it.categoryName }
+        assertTrue(afterSecondReplacement.values.none { it.refreshing })
+    }
+
+    @Test
+    fun manualRefreshRequestsPersistCoalesceClaimReleaseAndAcknowledge() = withPreferences { preferences ->
+        val generation = preferences.enqueueManualRefreshRequest(
+            appWidgetId = 42,
+            expectedIncarnation = null,
+            expectedRevision = 0L,
+            categoryNames = listOf(NewsCategory.Top.name),
+            weather = true,
+            rainAlert = false,
+            nowMillis = 10_000L,
+        )
+        assertNotNull(generation)
+        assertTrue(preferences.hasPendingManualRefreshRequests())
+        assertEquals(generation, preferences.enqueueManualRefreshRequest(
+            appWidgetId = 42,
+            expectedIncarnation = null,
+            expectedRevision = 0L,
+            categoryNames = listOf(NewsCategory.Top.name),
+            weather = true,
+            rainAlert = false,
+            nowMillis = 11_000L,
+        ))
+        val firstClaim = preferences.claimPendingManualRefreshRequests(generation!!, setOf(42))
+        assertEquals(1, firstClaim.size)
+        assertEquals(setOf(NewsCategory.Top.name), firstClaim.single().categoryNames.toSet())
+        preferences.releaseManualRefreshRequests(setOf(firstClaim.single().requestId), generation)
+        val afterRestart = preferences.claimPendingManualRefreshRequests(generation, setOf(42))
+        assertEquals(firstClaim.single().requestId, afterRestart.single().requestId)
+        assertTrue(preferences.acknowledgeManualRefreshRequests(setOf(afterRestart.single().requestId), generation))
+        assertFalse(preferences.hasPendingManualRefreshRequests())
+        assertTrue(preferences.claimPendingManualRefreshRequests(generation, setOf(42)).isEmpty())
+    }
+
+    @Test
+    fun manualRequestIsDiscardedWhenWidgetIncarnationOrLiveIdDoesNotMatch() = withPreferences { preferences ->
+        val enabled = preferences.setWidgetPersonalizationEnabled(73, true) as WidgetConfigMutationResult.Saved
+        val record = enabled.record
+        val generation = preferences.enqueueManualRefreshRequest(
+            appWidgetId = 73,
+            expectedIncarnation = record.incarnation,
+            expectedRevision = record.revision,
+            categoryNames = listOf(NewsCategory.Top.name),
+            weather = false,
+            rainAlert = false,
+        )!!
+        assertTrue(preferences.claimPendingManualRefreshRequests(generation, emptySet()).isEmpty())
+        val secondGeneration = preferences.enqueueManualRefreshRequest(
+            appWidgetId = 73,
+            expectedIncarnation = record.incarnation,
+            expectedRevision = record.revision,
+            categoryNames = listOf(NewsCategory.Top.name),
+            weather = false,
+            rainAlert = false,
+        )!!
+        val changed = preferences.updateInstanceUserWidgetConfig(
+            73,
+            record.incarnation,
+            record.revision,
+            record.toUserWidgetConfig().copy(displayCount = 5),
+        )
+        assertTrue(changed is WidgetConfigMutationResult.Saved)
+        assertTrue(preferences.claimPendingManualRefreshRequests(secondGeneration, setOf(73)).isEmpty())
+    }
+
+    @Test
+    fun firstPersonalizationSnapshotsCurrentCommonWeatherRainAndIntervalDefaults() = withPreferences { preferences ->
+        preferences.updateFixedLocationSettings("仙台市")
+        preferences.updateRainAlertEnabled(true)
+        preferences.updateInterval(30L)
+        val saved = preferences.setWidgetPersonalizationEnabled(74, true) as WidgetConfigMutationResult.Saved
+        val effective = preferences.currentSettingsForWidget(74)
+        assertEquals(WeatherLocationMode.Fixed, effective.weatherLocationMode)
+        assertEquals("仙台市", effective.fixedLocationQuery)
+        assertEquals(WeatherLocationMode.Fixed, saved.record.weatherLocationModeOverride?.let(WeatherLocationMode::fromName))
+        assertEquals("仙台市", saved.record.fixedLocationQueryOverride)
+        assertEquals(true, saved.record.rainAlertEnabledOverride)
+        assertEquals(30L, saved.record.updateIntervalMinutesOverride)
+    }
+
+    @Test
+    fun personalWeatherResultUsesItsOwnerBindingAndDoesNotOverwriteCommonWeather() = withPreferences { preferences ->
+        val now = System.currentTimeMillis()
+        preferences.saveWeather(1, 12.0, "Common", now)
+        val enabled = preferences.setWidgetPersonalizationEnabled(91, true) as WidgetConfigMutationResult.Saved
+        val saved = preferences.updateInstanceUserWidgetConfig(
+            91,
+            enabled.record.incarnation,
+            enabled.record.revision,
+            enabled.record.toUserWidgetConfig().copy(
+                weatherLocationModeOverride = WeatherLocationMode.Fixed,
+                fixedLocationQueryOverride = "Osaka",
+            ),
+        ) as WidgetConfigMutationResult.Saved
+        val key = weatherRequestKey(34.6937, 135.5023)
+        assertTrue(preferences.saveSharedWeatherCache(
+            results = listOf(SharedWeatherResultRecord(key, 61, 21.5, now, now)),
+            bindings = listOf(SharedWeatherBinding(91, saved.record.incarnation, saved.record.revision, key, "Osaka")),
+            expectedGeneration = preferences.currentSettings().refreshGeneration,
+        ))
+        val personal = preferences.currentSettingsForWidget(91)
+        assertEquals(61, personal.weatherCode)
+        assertEquals(21.5, personal.temperatureCelsius!!, 0.0)
+        assertEquals("Osaka", personal.locationLabel)
+        val common = preferences.currentSettingsForWidget(92)
+        assertEquals(1, common.weatherCode)
+        assertEquals(now, common.weatherUpdatedAtMillis)
+    }
+
+    @Test
+    fun personalRainResultProjectsOnlyToItsOwnerAndKeepsCommonCompatibilityState() = withPreferences { preferences ->
+        val now = System.currentTimeMillis()
+        preferences.updateRainAlertEnabled(true)
+        preferences.saveRainAlert(RainAlertState(RainAlertLevel.Watch, 40, now + 40 * 60_000L, 0.7, false, now))
+        val commonBefore = preferences.currentSettings().rainAlertLevel
+        val enabled = preferences.setWidgetPersonalizationEnabled(92, true) as WidgetConfigMutationResult.Saved
+        val saved = preferences.updateInstanceUserWidgetConfig(
+            92, enabled.record.incarnation, enabled.record.revision,
+            enabled.record.toUserWidgetConfig().copy(
+                weatherLocationModeOverride = WeatherLocationMode.Fixed,
+                fixedLocationQueryOverride = "札幌市",
+                rainAlertEnabledOverride = true,
+            ),
+        ) as WidgetConfigMutationResult.Saved
+        val key = rainRequestKey(43.0, 141.0)
+        assertTrue(preferences.saveSharedRainCache(
+            records = listOf(SharedRainRecord(key, RainAlertLevel.Imminent.name, 10, now + 10 * 60_000L, 3.0, false, now)),
+            bindings = listOf(SharedRainBinding(92, saved.record.incarnation, saved.record.revision, key)),
+            expectedGeneration = preferences.currentSettings().refreshGeneration,
+        ))
+        assertEquals(RainAlertLevel.Imminent, preferences.currentSettingsForWidget(92).rainAlertLevel)
+        assertEquals(commonBefore, preferences.currentSettings().rainAlertLevel)
+        val changed = preferences.updateInstanceUserWidgetConfig(
+            92, saved.record.incarnation, saved.record.revision,
+            saved.record.toUserWidgetConfig().copy(rainAlertEnabledOverride = false),
+        ) as WidgetConfigMutationResult.Saved
+        assertEquals(RainAlertLevel.None, preferences.currentSettingsForWidget(92).rainAlertLevel)
+    }
+
+    @Test
+    fun sharedRainRepositoryAndProductionCoordinatorPersistIsolatedSuccessAndRetry() = withPreferences { preferences ->
+        val configA = preferences.setWidgetPersonalizationEnabled(101, true) as WidgetConfigMutationResult.Saved
+        val configB = preferences.setWidgetPersonalizationEnabled(102, true) as WidgetConfigMutationResult.Saved
+        val a = preferences.updateInstanceUserWidgetConfig(101, configA.record.incarnation, configA.record.revision,
+            configA.record.toUserWidgetConfig().copy(weatherLocationModeOverride = WeatherLocationMode.Fixed, fixedLocationQueryOverride = "札幌", rainAlertEnabledOverride = true)) as WidgetConfigMutationResult.Saved
+        val b = preferences.updateInstanceUserWidgetConfig(102, configB.record.incarnation, configB.record.revision,
+            configB.record.toUserWidgetConfig().copy(weatherLocationModeOverride = WeatherLocationMode.Fixed, fixedLocationQueryOverride = "札幌", rainAlertEnabledOverride = true)) as WidgetConfigMutationResult.Saved
+        val now = System.currentTimeMillis()
+        val key = rainRequestKey(43.0, 141.0)
+        var calls = 0
+        val outcomes = SharedRainAcquisitionCoordinator().fetchDue(listOf(
+            RainFetchDemand("a", key, 43.0, 141.0, 0L),
+            RainFetchDemand("b", key, 43.0, 141.0, 0L),
+        ), now) { _, _ -> calls++; RainAlertState(RainAlertLevel.Soon, 25, now + 25 * 60_000L, 1.2, false, now) }
+        assertEquals(1, calls)
+        assertEquals(setOf("a", "b"), outcomes.single().owners)
+        val bindings = listOf(
+            SharedRainBinding(101, a.record.incarnation, a.record.revision, key),
+            SharedRainBinding(102, b.record.incarnation, b.record.revision, key),
+        )
+        val alert = outcomes.single().value!!
+        assertTrue(preferences.saveSharedRainCache(
+            listOf(SharedRainRecord(key, alert.level.name, alert.minutesUntilRain, alert.rainAtMillis, alert.rainfallMmPerHour, alert.nearbyOnly, alert.updatedAtMillis)),
+            bindings, preferences.currentSettings().refreshGeneration,
+        ))
+        assertEquals(RainAlertLevel.Soon, preferences.currentSettingsForWidget(101).rainAlertLevel)
+        assertEquals(RainAlertLevel.Soon, preferences.currentSettingsForWidget(102).rainAlertLevel)
+
+        val otherKey = rainRequestKey(35.0, 139.0)
+        val failure = SharedRainAcquisitionCoordinator().fetchDue(
+            listOf(RainFetchDemand("common", otherKey, 35.0, 139.0, 0L)), now,
+        ) { _, _ -> error("offline") }.single()
+        assertNotNull(failure.failure)
+        val retry = SharedRainRecord(otherKey, RainAlertLevel.None.name, updatedAtMillis = now, lastError = "雨予報通信エラー", retryPending = true)
+        assertTrue(preferences.saveSharedRainCache(listOf(retry), emptyList(), preferences.currentSettings().refreshGeneration))
+        assertTrue(preferences.currentSharedRainCache().envelope.records.single { it.requestKey == otherKey }.retryPending)
+        assertEquals(RainAlertLevel.Soon, preferences.currentSettingsForWidget(101).rainAlertLevel)
+    }
+
+    @Test
+    fun rainOnlyManualIntentSurvivesClaimAndIsRemovedOnlyAfterDurableSchedule() = withPreferences { preferences ->
+        val record = (preferences.setWidgetPersonalizationEnabled(103, true) as WidgetConfigMutationResult.Saved).record
+        val generation = preferences.enqueueManualRefreshRequest(103, record.incarnation, record.revision, emptyList(), false, true)!!
+        val claimed = preferences.claimPendingManualRefreshRequests(generation, setOf(103)).single()
+        preferences.releaseManualRefreshRequests(setOf(claimed.requestId), generation)
+        val afterProcessRestart = preferences.claimPendingManualRefreshRequests(generation, setOf(103)).single()
+        assertTrue(afterProcessRestart.rainAlert)
+        assertTrue(preferences.markManualRainRequestsScheduled(setOf(afterProcessRestart.requestId), generation))
+        assertFalse(preferences.hasPendingManualRefreshRequests())
+    }
+
+    @Test
+    fun deletingOneWidgetPrunesOnlyItsSharedCacheAndPendingRequestReferences() = withPreferences { preferences ->
+        val first = preferences.setWidgetPersonalizationEnabled(104, true) as WidgetConfigMutationResult.Saved
+        val second = preferences.setWidgetPersonalizationEnabled(105, true) as WidgetConfigMutationResult.Saved
+        val keyA = rainRequestKey(35.0, 139.0)
+        val keyB = rainRequestKey(43.0, 141.0)
+        val generation = preferences.currentSettings().refreshGeneration
+        assertTrue(preferences.saveSharedRainCache(
+            listOf(
+                SharedRainRecord(keyA, RainAlertLevel.Soon.name, 10, System.currentTimeMillis() + 600_000L, 1.0, false, System.currentTimeMillis()),
+                SharedRainRecord(keyB, RainAlertLevel.Watch.name, 40, System.currentTimeMillis() + 2_400_000L, 0.7, false, System.currentTimeMillis()),
+            ),
+            listOf(
+                SharedRainBinding(104, first.record.incarnation, first.record.revision, keyA),
+                SharedRainBinding(105, second.record.incarnation, second.record.revision, keyB),
+            ), generation,
+        ))
+        preferences.enqueueManualRefreshRequest(104, first.record.incarnation, first.record.revision, listOf(NewsCategory.Top.name), false, false)
+        preferences.enqueueManualRefreshRequest(105, second.record.incarnation, second.record.revision, listOf(NewsCategory.World.name), false, false)
+        preferences.pruneWidgetInstanceConfigs(intArrayOf(105))
+        val cache = preferences.currentSharedRainCache().envelope
+        assertEquals(listOf(keyB), cache.records.map { it.requestKey })
+        assertEquals(listOf(105), cache.bindings.mapNotNull { it.appWidgetId })
+        val pending = preferences.currentManualRefreshRequests()
+        assertEquals(listOf(105), pending.envelope.requests.mapNotNull { it.appWidgetId })
+    }
+
+    @Test
+    fun rainRefreshMarkerReplacementIsGenerationOwnedAndOldSaveCannotClearNewOwner() = withPreferences { preferences ->
+        val key = rainRequestKey(35.0, 139.0)
+        val old = SharedRainRecord(key, RainAlertLevel.None.name, refreshing = true, refreshGeneration = 0L)
+        val oldBinding = SharedRainBinding(null, null, 0L, key, refreshing = true, refreshGeneration = 0L)
+        assertTrue(preferences.saveSharedRainCache(listOf(old), listOf(oldBinding), 0L))
+        val newGeneration = preferences.updateRefreshQueued(true)
+        assertEquals(1L, newGeneration)
+        val cleared = preferences.currentSharedRainCache().envelope
+        assertFalse(cleared.records.single().refreshing)
+        assertNull(cleared.records.single().refreshGeneration)
+        assertFalse(cleared.bindings.single().refreshing)
+
+        assertTrue(preferences.saveSharedRainCache(
+            listOf(old.copy(refreshing = true, refreshGeneration = newGeneration)),
+            listOf(oldBinding.copy(refreshing = true, refreshGeneration = newGeneration)), newGeneration,
+        ))
+        assertFalse(preferences.saveSharedRainCache(listOf(old.copy(refreshing = false, refreshGeneration = null)), emptyList(), 0L))
+        assertFalse(preferences.clearSharedRainRefreshing(0L))
+        val current = preferences.currentSharedRainCache().envelope
+        assertTrue(current.records.single().refreshing)
+        assertEquals(newGeneration, current.records.single().refreshGeneration)
+    }
+
+    @Test
+    fun manualQueueToSharedWeatherAndRainPersistenceProjectionSurvivesRetryAndRestart() = withPreferences { preferences ->
+        val created = preferences.setWidgetPersonalizationEnabled(106, true) as WidgetConfigMutationResult.Saved
+        val configured = preferences.updateInstanceUserWidgetConfig(
+            106, created.record.incarnation, created.record.revision,
+            created.record.toUserWidgetConfig().copy(
+                weatherLocationModeOverride = WeatherLocationMode.Fixed,
+                fixedLocationQueryOverride = "札幌市",
+                rainAlertEnabledOverride = true,
+                updateIntervalMinutesOverride = 30L,
+            ),
+        ) as WidgetConfigMutationResult.Saved
+        val generation = preferences.enqueueManualRefreshRequest(
+            106, configured.record.incarnation, configured.record.revision, emptyList(), weather = true, rainAlert = true,
+        )!!
+        val firstClaim = preferences.claimPendingManualRefreshRequests(generation, setOf(106)).single()
+        val now = System.currentTimeMillis()
+        val weatherKey = weatherRequestKey(43.0, 141.0)
+        var weatherCalls = 0
+        val weather = SharedWeatherAcquisitionCoordinator().fetchDue(listOf(
+            WeatherFetchDemand("widget:106", weatherKey, 43.0, 141.0, 30L, 0L, firstClaim.weather),
+        ), now) { _, _ ->
+            weatherCalls++
+            com.tksapec.ywidget.network.CurrentWeather(61, 19.0, now)
+        }.single().value!!
+        assertEquals(1, weatherCalls)
+        val rainKey = rainRequestKey(43.0, 141.0)
+        var rainCalls = 0
+        val rain = SharedRainAcquisitionCoordinator().fetchDue(listOf(
+            RainFetchDemand("widget:106", rainKey, 43.0, 141.0, 0L, firstClaim.rainAlert),
+        ), now) { _, _ ->
+            rainCalls++
+            RainAlertState(RainAlertLevel.Imminent, 10, now + 10 * 60_000L, 2.4, false, now)
+        }.single().value!!
+        assertEquals(1, rainCalls)
+        assertTrue(preferences.saveSharedWeatherCache(
+            listOf(SharedWeatherResultRecord(weatherKey, weather.code, weather.temperatureCelsius, weather.validAtMillis, now)),
+            listOf(SharedWeatherBinding(106, configured.record.incarnation, configured.record.revision, weatherKey, "札幌市")),
+            generation,
+        ))
+        assertTrue(preferences.saveSharedRainCache(
+            listOf(SharedRainRecord(rainKey, rain.level.name, rain.minutesUntilRain, rain.rainAtMillis, rain.rainfallMmPerHour, rain.nearbyOnly, rain.updatedAtMillis)),
+            listOf(SharedRainBinding(106, configured.record.incarnation, configured.record.revision, rainKey)),
+            generation,
+        ))
+        val projected = preferences.currentSettingsForWidget(106)
+        assertEquals(61, projected.weatherCode)
+        assertEquals(19.0, projected.temperatureCelsius!!, 0.0)
+        assertEquals(RainAlertLevel.Imminent, projected.rainAlertLevel)
+        assertEquals(RainAlertLevel.None, preferences.currentSettings().rainAlertLevel)
+
+        preferences.releaseManualRefreshRequests(setOf(firstClaim.requestId), generation)
+        val afterRestart = preferences.claimPendingManualRefreshRequests(generation, setOf(106)).single()
+        assertEquals(firstClaim.requestId, afterRestart.requestId)
+        assertTrue(preferences.acknowledgeManualRefreshRequests(setOf(afterRestart.requestId), generation))
+        assertFalse(preferences.hasPendingManualRefreshRequests())
+    }
+
+    @Test
     fun widgetInstanceConfigAndCategoryCacheDriveWidgetProjection() = withPreferences { preferences ->
         preferences.updateSelectedCategories(setOf(NewsCategory.Top, NewsCategory.World))
         val candidate = WidgetInstanceConfigEnvelope(records = listOf(WidgetInstanceConfigRecord(42, "12345678-1234-1234-1234-123456789012", 1, true, listOf("Top", "World"), 4, "Standard", emptyLauncherAppSlots())))

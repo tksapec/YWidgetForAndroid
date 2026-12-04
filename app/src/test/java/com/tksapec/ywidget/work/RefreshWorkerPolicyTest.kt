@@ -181,8 +181,8 @@ class RefreshWorkerPolicyTest {
     }
 
     @Test
-    fun userRefreshAlwaysReplacesExistingWork() {
-        assertEquals(ExistingWorkPolicy.REPLACE, RefreshWorker.userEnqueuePolicy())
+    fun userRefreshAppendsAfterExistingWorkToPreservePendingIntents() {
+        assertEquals(ExistingWorkPolicy.APPEND_OR_REPLACE, RefreshWorker.userEnqueuePolicy())
     }
 
     @Test

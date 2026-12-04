@@ -14,6 +14,7 @@ data class WidgetNewsProfile(
     val appWidgetId: Int,
     val personalized: Boolean,
     val categories: Set<NewsCategory>,
+    val intervalMinutes: Long = 60L,
 )
 
 @Serializable
@@ -26,6 +27,10 @@ data class WidgetInstanceConfigRecord(
     val displayCount: Int,
     val displayStyle: String,
     val launcherAppSlots: List<LauncherAppSlot>,
+    val weatherLocationModeOverride: String? = null,
+    val fixedLocationQueryOverride: String? = null,
+    val rainAlertEnabledOverride: Boolean? = null,
+    val updateIntervalMinutesOverride: Long? = null,
 )
 
 @Serializable
@@ -53,16 +58,22 @@ internal fun decodeWidgetInstanceConfig(
     raw: String?,
     json: Json,
 ): WidgetInstanceConfigRead {
-    if (raw.isNullOrBlank()) return WidgetInstanceConfigRead(WidgetInstanceConfigEnvelope(), writable = true)
+    if (raw == null) return WidgetInstanceConfigRead(WidgetInstanceConfigEnvelope(), writable = true)
     if (raw.toByteArray(Charsets.UTF_8).size > MAX_WIDGET_INSTANCE_CONFIG_BYTES) {
         return WidgetInstanceConfigRead(WidgetInstanceConfigEnvelope(), writable = false)
     }
+    if (raw.isBlank()) return WidgetInstanceConfigRead(WidgetInstanceConfigEnvelope(), writable = true)
     val envelope = runCatching { json.decodeFromString<WidgetInstanceConfigEnvelope>(raw) }.getOrNull()
         ?: return WidgetInstanceConfigRead(WidgetInstanceConfigEnvelope(), writable = false)
-    if (!isValidWidgetInstanceConfig(envelope)) {
+    val migrated = when (envelope.schemaVersion) {
+        1 -> envelope.copy(schemaVersion = WIDGET_INSTANCE_CONFIG_SCHEMA_VERSION)
+        WIDGET_INSTANCE_CONFIG_SCHEMA_VERSION -> envelope
+        else -> return WidgetInstanceConfigRead(WidgetInstanceConfigEnvelope(), writable = false)
+    }
+    if (!isValidWidgetInstanceConfig(migrated)) {
         return WidgetInstanceConfigRead(WidgetInstanceConfigEnvelope(), writable = false)
     }
-    return WidgetInstanceConfigRead(envelope, writable = true)
+    return WidgetInstanceConfigRead(migrated, writable = true)
 }
 
 internal fun encodeWidgetInstanceConfig(
@@ -90,6 +101,9 @@ internal fun isValidWidgetInstanceConfig(envelope: WidgetInstanceConfigEnvelope)
             record.displayCount in 3..8 &&
             DisplayStyle.entries.any { it.name == record.displayStyle } &&
             validLauncherSlots(record.launcherAppSlots)
+            && (record.weatherLocationModeOverride == null || WeatherLocationMode.entries.any { it.name == record.weatherLocationModeOverride })
+            && (record.fixedLocationQueryOverride == null || isSafeWidgetConfigText(record.fixedLocationQueryOverride, 256))
+            && (record.updateIntervalMinutesOverride == null || record.updateIntervalMinutesOverride in SUPPORTED_UPDATE_INTERVALS)
     }
 }
 
@@ -109,6 +123,10 @@ internal fun WidgetInstanceConfigRecord.toUserWidgetConfig(): UserWidgetConfig =
     displayCount = displayCount,
     displayStyle = DisplayStyle.fromName(displayStyle),
     launcherAppSlots = normalizeLauncherAppSlots(launcherAppSlots),
+    weatherLocationModeOverride = weatherLocationModeOverride?.let(WeatherLocationMode::fromName),
+    fixedLocationQueryOverride = fixedLocationQueryOverride,
+    rainAlertEnabledOverride = rainAlertEnabledOverride,
+    updateIntervalMinutesOverride = updateIntervalMinutesOverride,
 )
 
 internal fun isValidUserWidgetConfig(config: UserWidgetConfig): Boolean =
@@ -122,9 +140,17 @@ data class UserWidgetConfig(
     val displayCount: Int,
     val displayStyle: DisplayStyle,
     val launcherAppSlots: List<LauncherAppSlot>,
+    val weatherLocationModeOverride: WeatherLocationMode? = null,
+    val fixedLocationQueryOverride: String? = null,
+    val rainAlertEnabledOverride: Boolean? = null,
+    val updateIntervalMinutesOverride: Long? = null,
 )
 
-internal const val WIDGET_INSTANCE_CONFIG_SCHEMA_VERSION = 1
+private fun isSafeWidgetConfigText(value: String, maxChars: Int): Boolean =
+    value.length <= maxChars && value.none(Char::isISOControl)
+
+internal const val WIDGET_INSTANCE_CONFIG_SCHEMA_VERSION = 2
 internal const val MAX_WIDGET_INSTANCE_RECORDS = 64
 internal const val MAX_WIDGET_INSTANCE_CONFIG_BYTES = 128 * 1024
 private const val MAX_WIDGET_CONFIG_TEXT_CHARS = 256
+internal val SUPPORTED_UPDATE_INTERVALS = setOf(10L, 15L, 30L, 60L)

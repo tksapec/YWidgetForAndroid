@@ -62,7 +62,7 @@ class WidgetRefreshSetupWorker(
         RefreshWorker.reconcileQueuedState(context, preferences)
         RefreshWorker.schedulePeriodicFromSettings(context)
         if (inputData.getBoolean(INPUT_REFRESH_IMMEDIATELY, false)) {
-            RefreshWorker.enqueueImmediateByUser(context)
+            RefreshWorker.enqueueImmediateByUser(context, includeRainAlert = false)
             RainAlertWorker.enqueueImmediateIfConfigured(context)
         } else {
             RainAlertWorker.scheduleFromSettings(context)

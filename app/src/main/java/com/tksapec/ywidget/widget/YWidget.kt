@@ -1,6 +1,7 @@
 package com.tksapec.ywidget.widget
 
 import android.appwidget.AppWidgetManager
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -67,7 +68,6 @@ import com.tksapec.ywidget.data.rainIntensityLabel
 import com.tksapec.ywidget.data.refreshDiagnosticSummary
 import com.tksapec.ywidget.data.remainingRainMinutes
 import com.tksapec.ywidget.data.weatherIconForCode
-import com.tksapec.ywidget.work.RainAlertWorker
 import com.tksapec.ywidget.work.RefreshWorker
 import com.tksapec.ywidget.work.WidgetRefreshSetupWorker
 import java.text.BreakIterator
@@ -83,7 +83,24 @@ class YWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
-        val settings = WidgetPreferences(context).currentSettingsForWidget(appWidgetId)
+        val storedSettings = WidgetPreferences(context).currentSettingsForWidget(appWidgetId)
+        val currentLocationPermission = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val settings = if (storedSettings.weatherLocationMode == com.tksapec.ywidget.data.WeatherLocationMode.Current && !currentLocationPermission) {
+            storedSettings.copy(
+                weatherCode = null,
+                temperatureCelsius = null,
+                weatherUpdatedAtMillis = 0L,
+                locationLabel = null,
+                lastWeatherError = "位置情報が許可されていません",
+                rainAlertLevel = com.tksapec.ywidget.data.RainAlertLevel.None,
+                rainAlertMinutesUntilRain = null,
+                rainAlertRainAtMillis = null,
+                rainAlertRainfallMmPerHour = null,
+                rainAlertUpdatedAtMillis = 0L,
+                lastRainAlertError = "雨予報用の位置情報を取得できません",
+            )
+        } else storedSettings
         provideContent {
             YWidgetContent(settings = settings)
         }
@@ -688,7 +705,6 @@ class RefreshAction : ActionCallback {
         try {
             val appWidgetId = GlanceAppWidgetManager(appContext).getAppWidgetId(glanceId)
             RefreshWorker.enqueueImmediateForWidget(appContext, appWidgetId)
-            RainAlertWorker.enqueueImmediateIfConfigured(appContext)
             safeUpdateAll(appContext)
         } catch (error: CancellationException) {
             throw error

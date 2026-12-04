@@ -37,7 +37,14 @@ import com.tksapec.ywidget.data.RefreshResult
 import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
+import com.tksapec.ywidget.work.RainAlertWorker
 import com.tksapec.ywidget.data.NewsCategoryFetchUpdate
+import com.tksapec.ywidget.data.SharedWeatherBinding
+import com.tksapec.ywidget.data.SharedWeatherResultRecord
+import com.tksapec.ywidget.data.WeatherFetchDemand
+import com.tksapec.ywidget.data.SharedWeatherAcquisitionCoordinator
+import com.tksapec.ywidget.data.projectSharedWeather
+import com.tksapec.ywidget.data.weatherRequestKey
 import com.tksapec.ywidget.data.planSharedNewsCategories
 import com.tksapec.ywidget.widget.YWidgetReceiver
 import com.tksapec.ywidget.data.classifyNewsRefresh
@@ -46,6 +53,7 @@ import com.tksapec.ywidget.data.hasFreshCachedCurrentLocation
 import com.tksapec.ywidget.data.hasInterruptedRefreshAttempt
 import com.tksapec.ywidget.data.hasStaleRefreshState
 import com.tksapec.ywidget.data.isRefreshDue
+import com.tksapec.ywidget.data.isWeatherRefreshDue
 import com.tksapec.ywidget.data.isOrphanedQueuedRefresh
 import com.tksapec.ywidget.data.needsRefreshStateCleanupAfterFinish
 import com.tksapec.ywidget.data.planRefreshRequests
@@ -64,6 +72,7 @@ import com.tksapec.ywidget.widget.redrawAllWidgetsAfterRefreshFinished
 import com.tksapec.ywidget.widget.safeUpdateAll
 import java.io.IOException
 import java.util.Locale
+import java.text.Normalizer
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
@@ -88,17 +97,46 @@ class RefreshWorker(
             currentGeneration = currentGeneration,
         ) ?: return Result.success()
         val refreshDueOnly = inputData.getBoolean(REFRESH_DUE_ONLY_INPUT_KEY, false)
+        val targetWidgetId = inputData.getInt(TARGET_WIDGET_ID_INPUT_KEY, INVALID_WIDGET_ID)
+        val liveIds = AppWidgetManager.getInstance(applicationContext)
+            .getAppWidgetIds(ComponentName(applicationContext, YWidgetReceiver::class.java)).toSet()
+        val allProfiles = applicationContext.widgetNewsProfiles()
+        if (allProfiles.isEmpty()) {
+            preferences.discardManualRefreshRequestsIfNoWidgets(expectedGeneration)
+            preferences.clearRefreshQueuedIfGeneration(expectedGeneration)
+            return Result.success()
+        }
+        val manualRequests = preferences.claimPendingManualRefreshRequests(expectedGeneration, liveIds)
+        val manualRequestIds = manualRequests.mapTo(mutableSetOf()) { it.requestId }
+        val manualInvocation = inputData.getBoolean(MANUAL_REQUEST_INPUT_KEY, false)
+        if (manualInvocation && manualRequests.isEmpty()) {
+            preferences.clearRefreshQueuedIfGeneration(expectedGeneration)
+            return Result.success()
+        }
+        val manualRainRequests = manualRequests.filter { it.rainAlert }
+        if (manualRainRequests.isNotEmpty()) {
+            try {
+                RainAlertWorker.enqueueManualRequests(applicationContext, manualRainRequests)
+                check(preferences.markManualRainRequestsScheduled(
+                    manualRainRequests.mapTo(mutableSetOf()) { it.requestId }, expectedGeneration,
+                )) { "手動雨予報要求の状態を保存できません" }
+            } catch (error: CancellationException) {
+                preferences.releaseManualRefreshRequests(manualRequestIds, expectedGeneration)
+                throw error
+            } catch (error: Exception) {
+                preferences.releaseManualRefreshRequests(manualRequestIds, expectedGeneration)
+                return Result.retry()
+            }
+        }
         val baseRequestPlan = planRefreshRequests(
             initialSettings,
             System.currentTimeMillis(),
             dueOnly = refreshDueOnly,
             retryAttempt = runAttemptCount > 0,
-        )
-        val targetWidgetId = inputData.getInt(TARGET_WIDGET_ID_INPUT_KEY, INVALID_WIDGET_ID)
-        val profiles = applicationContext.widgetNewsProfiles()
-            .let { all -> if (targetWidgetId > 0) all.filter { it.appWidgetId == targetWidgetId } else all }
+        ).let { plan -> if (manualInvocation) plan.copy(news = false, weather = false, newsCategories = emptySet()) else plan }
+        val profiles = allProfiles.let { all -> if (targetWidgetId > 0) all.filter { it.appWidgetId == targetWidgetId } else all }
         val categoryCache = preferences.currentNewsCategoryCache()
-        val sharedCategories = planSharedNewsCategories(
+        val plannedCategories = if (manualInvocation) emptySet() else planSharedNewsCategories(
             profiles = profiles,
             cache = categoryCache.envelope,
             legacyRetryCategories = initialSettings.pendingNewsRetryCategories,
@@ -108,11 +146,19 @@ class RefreshWorker(
             retryAttempt = runAttemptCount > 0,
             interruptedLegacyRefresh = initialSettings.newsRefreshing,
         )
+        val forcedCategories = manualRequests.flatMap { request -> request.categoryNames }
+            .mapNotNullTo(mutableSetOf(), NewsCategory::fromName)
+        val sharedCategories = plannedCategories + forcedCategories
+        val scopedWeatherDue = refreshDueOnly && liveIds.any { id ->
+            preferences.currentSettingsForWidget(id).isWeatherRefreshDue(System.currentTimeMillis(), scheduledTick = false)
+        }
         val requestPlan = baseRequestPlan.copy(
-            news = sharedCategories.isNotEmpty(),
+            news = sharedCategories.isNotEmpty() || manualRequests.any { it.categoryNames.isNotEmpty() },
             newsCategories = sharedCategories,
+            weather = baseRequestPlan.weather || manualRequests.any { it.weather } || scopedWeatherDue,
         )
         if (!requestPlan.hasRequests) {
+            preferences.acknowledgeManualRefreshRequests(manualRequestIds, expectedGeneration)
             if (runAttemptCount > 0 && initialSettings.hasInterruptedRefreshAttempt()) {
                 preferences.finishRefreshIfGeneration(
                     expectedGeneration = expectedGeneration,
@@ -134,6 +180,7 @@ class RefreshWorker(
         }
         var retryWeather = false
         var retryQueued = false
+        var cancelled = false
         var newsHandled = false
         var weatherHandled = false
         var unresolvedNewsRetryRemainder = false
@@ -168,6 +215,7 @@ class RefreshWorker(
                 val rssClient = RssClient()
                 if (requestPlan.news) {
                     val categories = NewsCategory.entries.filter { it in requestPlan.newsCategories }
+                    preferences.updateNewsCategoriesRefreshing(categories.toSet(), true, expectedGeneration)
                     val categoryResults: List<kotlin.Result<List<NewsItem>>> = fetchNewsBatchPreservingPartial(
                         categories = categories,
                         categoryTimeoutMillis = NEWS_CATEGORY_TIMEOUT_MILLIS,
@@ -249,62 +297,21 @@ class RefreshWorker(
                 }
 
                 if (requestPlan.weather) {
-                    preferences.updateWeatherRefreshing(true, expectedGeneration)
-                    if (shouldRedrawWhenWeatherRefreshStarts(settings)) {
-                        safeUpdateAll(applicationContext)
-                    }
-                    try {
-                        val target = resolveWeatherTarget(
-                            settings = settings,
-                            preferences = preferences,
-                            expectedGeneration = expectedGeneration,
-                        )
-                        try {
-                            val weather = kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
-                                WeatherClient().fetch(target.latitude, target.longitude)
-                            }
-                            preferences.saveWeather(
-                                code = weather.code,
-                                temperatureCelsius = weather.temperatureCelsius,
-                                locationLabel = target.label,
-                                updatedAtMillis = System.currentTimeMillis(),
-                                expectedGeneration = expectedGeneration,
-                                retryWeather = false,
-                            )
-                            logRefreshState("after saveWeather", preferences)
-                            safeUpdateAll(applicationContext)
-                            weatherHandled = true
-                            successfulServiceCount++
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (error: Exception) {
-                            preferences.saveWeatherError(
-                                message = userFacingWeatherErrorMessage(error),
-                                expectedGeneration = expectedGeneration,
-                                retryWeather = isTransientFailure(error) &&
-                                    shouldRetryTransientFailure(true, runAttemptCount),
-                            )
-                            logRefreshState("after saveWeatherError", preferences)
-                            safeUpdateAll(applicationContext)
-                            weatherHandled = true
-                            failedServiceCount++
-                            retryWeather = isTransientFailure(error)
-                        }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        preferences.saveWeatherError(
-                            message = userFacingWeatherErrorMessage(error),
-                            expectedGeneration = expectedGeneration,
-                            retryWeather = isTransientFailure(error) &&
-                                shouldRetryTransientFailure(true, runAttemptCount),
-                        )
-                        logRefreshState("after saveWeatherTargetError", preferences)
-                        safeUpdateAll(applicationContext)
-                        weatherHandled = true
-                        failedServiceCount++
-                        retryWeather = isTransientFailure(error)
-                    }
+                    val outcome = refreshWeatherForLiveWidgets(
+                        preferences = preferences,
+                        liveWidgetIds = liveIds,
+                        targetWidgetId = targetWidgetId,
+                        manualRequests = manualRequests,
+                        manualInvocation = manualInvocation,
+                        dueOnly = refreshDueOnly,
+                        expectedGeneration = expectedGeneration,
+                        runAttemptCount = runAttemptCount,
+                    )
+                    weatherHandled = true
+                    successfulServiceCount += outcome.successCount
+                    failedServiceCount += outcome.failureCount
+                    retryWeather = outcome.retry
+                    safeUpdateAll(applicationContext)
                 }
             }
             val afterRefresh = preferences.currentSettings()
@@ -339,6 +346,7 @@ class RefreshWorker(
                 else -> Result.success()
             }
         } catch (error: CancellationException) {
+            cancelled = true
             finalRefreshResult = RefreshResult.Cancelled
             finalRefreshMessage = "更新が中断されました"
             withContext(NonCancellable) {
@@ -392,8 +400,26 @@ class RefreshWorker(
             }
             result = if (retryQueued) Result.retry() else Result.failure()
         } finally {
+            withContext(NonCancellable) {
+                if (manualRequestIds.isNotEmpty()) {
+                    if (!ownsRefreshState || cancelled || retryQueued) {
+                        preferences.releaseManualRefreshRequests(manualRequestIds, expectedGeneration)
+                    } else {
+                        preferences.acknowledgeManualRefreshRequests(manualRequestIds, expectedGeneration)
+                    }
+                }
+            }
             if (ownsRefreshState) {
                 withContext(NonCancellable) {
+                    if (requestPlan.news) {
+                        runCatching {
+                            preferences.updateNewsCategoriesRefreshing(requestPlan.newsCategories, false, expectedGeneration)
+                        }.onFailure { error ->
+                            Log.w("RefreshWorker", "Could not clear category refresh state (${error.javaClass.simpleName})")
+                        }
+                    }
+                    runCatching { preferences.clearSharedWeatherRefreshing(expectedGeneration) }
+                        .onFailure { error -> Log.w("RefreshWorker", "Could not clear shared weather refresh state (${error.javaClass.simpleName})") }
                     finishRefreshAndRedraw(
                         finishRefresh = {
                             preferences.finishRefreshIfGeneration(
@@ -428,6 +454,207 @@ class RefreshWorker(
         return result
     }
 
+    private suspend fun refreshWeatherForLiveWidgets(
+        preferences: WidgetPreferences,
+        liveWidgetIds: Set<Int>,
+        targetWidgetId: Int,
+        manualRequests: List<com.tksapec.ywidget.data.ManualRefreshRequest>,
+        manualInvocation: Boolean,
+        dueOnly: Boolean,
+        expectedGeneration: Long,
+        runAttemptCount: Int,
+    ): WeatherRefreshSummary {
+        val now = System.currentTimeMillis()
+        val settingsById = liveWidgetIds.sorted().associateWith { id -> preferences.currentSettingsForWidget(id) }
+        val forcedManual = manualRequests.filter { it.weather }
+        val requirements = mutableListOf<Pair<Int?, WidgetSettings>>()
+        if (manualInvocation) {
+            if (forcedManual.any { it.appWidgetId == null }) requirements += null to preferences.currentSettings()
+            forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
+        } else if (targetWidgetId > 0) {
+            settingsById[targetWidgetId]?.let { requirements += targetWidgetId to it }
+        } else {
+            settingsById.forEach { (id, settings) -> requirements += id to settings }
+        }
+        val distinct = requirements.map { (id, settings) ->
+            val ownerId = id.takeIf { settings.personalizationEnabled }
+            val incarnation = settings.widgetInstanceIncarnation.takeIf { ownerId != null }
+            val revision = settings.widgetConfigRevision.takeIf { ownerId != null } ?: 0L
+            WeatherOwnerRequirement(
+                token = if (ownerId == null) "common" else "widget:$ownerId:$incarnation:$revision",
+                appWidgetId = ownerId,
+                incarnation = incarnation,
+                revision = revision,
+                settings = settings,
+                force = manualInvocation || targetWidgetId > 0 || !dueOnly,
+            )
+        }.distinctBy { it.token }.filter { requirement ->
+            requirement.settings.weatherEnabled && requirement.settings.weatherLocationMode != WeatherLocationMode.Disabled
+        }
+        // Resolve all consumers so a longer-interval owner can bind to data fetched
+        // for a shorter-interval owner at the same real location.
+        val candidates = distinct
+        if (candidates.isEmpty()) return WeatherRefreshSummary()
+
+        val cacheRead = preferences.currentSharedWeatherCache()
+        if (!cacheRead.writable) return WeatherRefreshSummary(failureCount = 1)
+        val oldResults = cacheRead.envelope.results.associateBy { it.requestKey }
+        val resolved = mutableListOf<ResolvedWeatherRequirement>()
+        val unresolvedBindings = mutableListOf<SharedWeatherBinding>()
+        var currentTarget: WeatherTarget? = null
+        val fixedTargets = mutableMapOf<String, WeatherTarget>()
+        var resolutionFailures = 0
+        var retry = false
+
+        for (requirement in candidates) {
+            try {
+                val target = when (requirement.settings.weatherLocationMode) {
+                    WeatherLocationMode.Current -> {
+                        if (!hasLocationPermission()) throw SecurityException(LOCATION_PERMISSION_DENIED_MESSAGE)
+                        currentTarget ?: resolveWeatherTarget(requirement.settings, preferences, expectedGeneration).also { currentTarget = it }
+                    }
+                    WeatherLocationMode.Fixed -> {
+                        val queryKey = normalizeGeocodeQuery(requirement.settings.fixedLocationQuery)
+                        fixedTargets[queryKey] ?: resolveWeatherTarget(requirement.settings, preferences, expectedGeneration)
+                            .also { fixedTargets[queryKey] = it }
+                    }
+                    WeatherLocationMode.Disabled -> continue
+                }
+                val key = weatherRequestKey(target.latitude, target.longitude)
+                val previous = projectSharedWeather(cacheRead.envelope, requirement.appWidgetId, requirement.incarnation, requirement.revision, now)
+                val fetchedAt = oldResults[key]?.fetchedAtMillis ?: previous?.updatedAtMillis ?: 0L
+                resolved += ResolvedWeatherRequirement(requirement, key, target, fetchedAt)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val transient = isTransientFailure(error)
+                val shouldRetry = transient && shouldRetryTransientFailure(true, runAttemptCount)
+                retry = retry || transient
+                resolutionFailures++
+                unresolvedBindings += SharedWeatherBinding(
+                    appWidgetId = requirement.appWidgetId,
+                    incarnation = requirement.incarnation,
+                    configRevision = requirement.revision,
+                    requestKey = null,
+                    locationLabel = null,
+                    unresolvedError = userFacingWeatherErrorMessage(error),
+                    retryPending = shouldRetry,
+                )
+            }
+        }
+
+        val demands = resolved.map { item ->
+            WeatherFetchDemand(
+                ownerToken = item.requirement.token,
+                requestKey = item.requestKey,
+                latitude = item.target.latitude,
+                longitude = item.target.longitude,
+                intervalMinutes = item.requirement.settings.updateIntervalMinutes,
+                lastFetchedAtMillis = item.lastFetchedAtMillis,
+                force = item.requirement.force,
+            )
+        }
+        val ownerByToken = resolved.associateBy { it.requirement.token }
+        val outcomeList = SharedWeatherAcquisitionCoordinator().fetchDue(demands, now) { latitude, longitude ->
+            val key = weatherRequestKey(latitude, longitude)
+            val group = resolved.filter { it.requestKey == key }
+            if (group.any { it.requirement.settings.weatherLocationMode == WeatherLocationMode.Current } &&
+                group.none { it.requirement.settings.weatherLocationMode == WeatherLocationMode.Fixed } &&
+                !hasLocationPermission()) {
+                throw SecurityException(LOCATION_PERMISSION_DENIED_MESSAGE)
+            }
+            val old = oldResults[key] ?: SharedWeatherResultRecord(key)
+            val marked = old.copy(refreshing = true, refreshGeneration = expectedGeneration)
+            val markedBindings = group.map { item ->
+                SharedWeatherBinding(
+                    appWidgetId = item.requirement.appWidgetId,
+                    incarnation = item.requirement.incarnation,
+                    configRevision = item.requirement.revision,
+                    requestKey = key,
+                    locationLabel = item.target.label,
+                    refreshing = true,
+                    refreshGeneration = expectedGeneration,
+                )
+            }
+            if (!preferences.saveSharedWeatherCache(listOf(marked), markedBindings, expectedGeneration)) {
+                throw CancellationException("Weather refresh generation changed")
+            }
+            kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
+                WeatherClient().fetch(latitude, longitude)
+            }
+        }
+
+        val updatedResults = mutableMapOf<String, SharedWeatherResultRecord>()
+        val updatedBindings = unresolvedBindings.toMutableList()
+        var successful = 0
+        var failed = resolutionFailures
+        for (outcome in outcomeList) {
+            val owners = outcome.owners.mapNotNull(ownerByToken::get)
+            if (outcome.value != null) {
+                val weather = outcome.value
+                updatedResults[outcome.requestKey] = SharedWeatherResultRecord(
+                    requestKey = outcome.requestKey,
+                    code = weather.code,
+                    temperatureCelsius = weather.temperatureCelsius,
+                    validAtMillis = weather.validAtMillis,
+                    fetchedAtMillis = System.currentTimeMillis(),
+                )
+                owners.forEach { item ->
+                    updatedBindings += SharedWeatherBinding(
+                        appWidgetId = item.requirement.appWidgetId,
+                        incarnation = item.requirement.incarnation,
+                        configRevision = item.requirement.revision,
+                        requestKey = item.requestKey,
+                        locationLabel = item.target.label,
+                    )
+                }
+                successful++
+            } else {
+                val error = outcome.failure ?: IllegalStateException("Weather request did not complete")
+                val transient = isTransientFailure(error)
+                val shouldRetry = transient && shouldRetryTransientFailure(true, runAttemptCount)
+                retry = retry || transient
+                val previous = oldResults[outcome.requestKey] ?: SharedWeatherResultRecord(outcome.requestKey)
+                updatedResults[outcome.requestKey] = previous.copy(
+                    lastError = userFacingWeatherErrorMessage(error),
+                    retryPending = shouldRetry,
+                    refreshing = false,
+                    refreshGeneration = null,
+                )
+                owners.forEach { item ->
+                    updatedBindings += SharedWeatherBinding(
+                        appWidgetId = item.requirement.appWidgetId,
+                        incarnation = item.requirement.incarnation,
+                        configRevision = item.requirement.revision,
+                        requestKey = item.requestKey,
+                        locationLabel = item.target.label,
+                        retryPending = shouldRetry,
+                    )
+                }
+                failed++
+            }
+        }
+        val fetchedKeys = outcomeList.mapTo(mutableSetOf()) { it.requestKey }
+        resolved.filter { it.requestKey !in fetchedKeys }.forEach { item ->
+            val previousBinding = cacheRead.envelope.bindings.firstOrNull {
+                it.appWidgetId == item.requirement.appWidgetId &&
+                    it.incarnation == item.requirement.incarnation &&
+                    it.configRevision == item.requirement.revision
+            }
+            updatedBindings += SharedWeatherBinding(
+                appWidgetId = item.requirement.appWidgetId,
+                incarnation = item.requirement.incarnation,
+                configRevision = item.requirement.revision,
+                requestKey = item.requestKey,
+                locationLabel = item.target.label,
+                retryPending = previousBinding?.retryPending ?: false,
+            )
+        }
+        val saved = preferences.saveSharedWeatherCache(updatedResults.values.toList(), updatedBindings, expectedGeneration)
+        if (!saved && preferences.currentSettings().refreshGeneration == expectedGeneration) failed++
+        return WeatherRefreshSummary(successCount = successful, failureCount = failed, retry = retry)
+    }
+
     private fun hasLocationPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
             applicationContext,
@@ -460,7 +687,13 @@ class RefreshWorker(
     ): WeatherTarget {
         return when (settings.weatherLocationMode) {
             WeatherLocationMode.Current -> resolveCurrentLocation(settings, preferences, expectedGeneration)
-            WeatherLocationMode.Fixed -> resolveFixedLocation(settings, preferences, expectedGeneration)
+            WeatherLocationMode.Fixed -> resolveFixedLocation(
+                settings,
+                preferences,
+                expectedGeneration,
+                persistCommonSettings = !settings.personalizationEnabled ||
+                    (settings.weatherLocationModeOverride == null && settings.fixedLocationQueryOverride == null),
+            )
             WeatherLocationMode.Disabled -> error("\u5929\u6C17\u8868\u793A\u306A\u3057")
         }
     }
@@ -536,6 +769,7 @@ class RefreshWorker(
         settings: WidgetSettings,
         preferences: WidgetPreferences,
         expectedGeneration: Long,
+        persistCommonSettings: Boolean,
     ): WeatherTarget {
         val query = settings.fixedLocationQuery.trim()
         if (query.isBlank()) {
@@ -556,13 +790,15 @@ class RefreshWorker(
             geocodeLocationName(query)
         } ?: error("\u56FA\u5B9A\u5730\u57DF\u89E3\u6C7A\u5931\u6557")
         val label = address.toLocationLabel().ifBlank { query }
-        preferences.saveFixedLocation(
-            query = query,
-            latitude = address.latitude,
-            longitude = address.longitude,
-            label = label,
-            expectedGeneration = expectedGeneration,
-        )
+        if (persistCommonSettings) {
+            preferences.saveFixedLocation(
+                query = query,
+                latitude = address.latitude,
+                longitude = address.longitude,
+                label = label,
+                expectedGeneration = expectedGeneration,
+            )
+        }
         return WeatherTarget(
             latitude = address.latitude,
             longitude = address.longitude,
@@ -648,19 +884,27 @@ class RefreshWorker(
         private const val INVALID_GENERATION = -1L
         private const val REFRESH_DUE_ONLY_INPUT_KEY = "refresh_due_only"
         private const val TARGET_WIDGET_ID_INPUT_KEY = "target_widget_id"
+        private const val MANUAL_REQUEST_INPUT_KEY = "manual_request"
         private const val INVALID_WIDGET_ID = -1
         private val enqueueCoordinator = RefreshEnqueueCoordinator()
 
-        suspend fun enqueueImmediateByUser(context: Context) {
+        suspend fun enqueueImmediateByUser(context: Context, includeRainAlert: Boolean = true) {
             enqueueCoordinator.runSerialized {
                 val preferences = WidgetPreferences(context)
-                val refreshGeneration = preferences.updateRefreshQueued(true, clearPreviousRetryTargets = true)
+                val settings = preferences.currentSettings()
+                val refreshGeneration = preferences.enqueueManualRefreshRequest(
+                    appWidgetId = null,
+                    expectedIncarnation = null,
+                    expectedRevision = 0L,
+                    categoryNames = settings.selectedCategories.map(NewsCategory::name),
+                    weather = settings.weatherEnabled && settings.weatherLocationMode != WeatherLocationMode.Disabled,
+                    rainAlert = includeRainAlert && settings.rainAlertEnabled,
+                ) ?: error("更新要求を保存できませんでした")
                 try {
-                    enqueueImmediate(context, userEnqueuePolicy(), refreshGeneration)
+                    enqueueImmediate(context, userEnqueuePolicy(), refreshGeneration, manualRequest = true)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    preferences.clearRefreshQueuedIfGeneration(refreshGeneration)
                     throw error
                 }
             }
@@ -669,19 +913,26 @@ class RefreshWorker(
         suspend fun enqueueImmediateForWidget(context: Context, appWidgetId: Int) {
             enqueueCoordinator.runSerialized {
                 val preferences = WidgetPreferences(context)
-                val refreshGeneration = preferences.updateRefreshQueued(true, clearPreviousRetryTargets = true)
+                val settings = preferences.currentSettingsForWidget(appWidgetId)
+                val refreshGeneration = preferences.enqueueManualRefreshRequest(
+                    appWidgetId = appWidgetId,
+                    expectedIncarnation = settings.widgetInstanceIncarnation,
+                    expectedRevision = settings.widgetConfigRevision,
+                    categoryNames = settings.selectedCategories.map(NewsCategory::name),
+                    weather = settings.weatherEnabled && settings.weatherLocationMode != WeatherLocationMode.Disabled,
+                    rainAlert = settings.rainAlertEnabled,
+                ) ?: error("更新要求を保存できませんでした")
                 try {
-                    enqueueImmediate(context, userEnqueuePolicy(), refreshGeneration, targetWidgetId = appWidgetId)
+                    enqueueImmediate(context, userEnqueuePolicy(), refreshGeneration, manualRequest = true)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    preferences.clearRefreshQueuedIfGeneration(refreshGeneration)
                     throw error
                 }
             }
         }
 
-        internal fun userEnqueuePolicy(): ExistingWorkPolicy = ExistingWorkPolicy.REPLACE
+        internal fun userEnqueuePolicy(): ExistingWorkPolicy = ExistingWorkPolicy.APPEND_OR_REPLACE
 
         private suspend fun enqueueImmediate(
             context: Context,
@@ -689,6 +940,7 @@ class RefreshWorker(
             refreshGeneration: Long,
             dueOnly: Boolean = false,
             targetWidgetId: Int = INVALID_WIDGET_ID,
+            manualRequest: Boolean = false,
         ) {
             val request = OneTimeWorkRequestBuilder<RefreshWorker>()
                 .setInputData(
@@ -696,6 +948,7 @@ class RefreshWorker(
                         REFRESH_GENERATION_INPUT_KEY to refreshGeneration,
                         REFRESH_DUE_ONLY_INPUT_KEY to dueOnly,
                         TARGET_WIDGET_ID_INPUT_KEY to targetWidgetId,
+                        MANUAL_REQUEST_INPUT_KEY to manualRequest,
                     ),
                 )
                 .setConstraints(networkConstraints())
@@ -719,7 +972,7 @@ class RefreshWorker(
                 reconcileQueuedState(context, preferences)
                 val settings = preferences.currentSettings()
                 val now = System.currentTimeMillis()
-                if (settings.isRefreshDue(now)) {
+                if (isRefreshDueForLiveWidgets(context, preferences, settings, now, scheduledTick = false)) {
                     val policy = periodicEnqueuePolicy(settings, now)
                     val refreshGeneration = if (policy == ExistingWorkPolicy.REPLACE) {
                         preferences.updateRefreshQueued(true)
@@ -738,6 +991,14 @@ class RefreshWorker(
             }
         }
 
+        suspend fun enqueuePendingManualRequests(context: Context): Boolean = enqueueCoordinator.runSerialized {
+            val preferences = WidgetPreferences(context)
+            if (!preferences.hasPendingManualRefreshRequests()) return@runSerialized false
+            val generation = preferences.currentSettings().refreshGeneration
+            enqueueImmediate(context, ExistingWorkPolicy.APPEND_OR_REPLACE, generation, manualRequest = true)
+            true
+        }
+
         internal fun periodicEnqueuePolicy(settings: WidgetSettings, now: Long): ExistingWorkPolicy {
             return if (settings.hasStaleRefreshState(now)) {
                 ExistingWorkPolicy.REPLACE
@@ -746,9 +1007,42 @@ class RefreshWorker(
             }
         }
 
+        internal suspend fun isRefreshDueForLiveWidgets(
+            context: Context,
+            preferences: WidgetPreferences,
+            settings: WidgetSettings,
+            nowMillis: Long,
+            scheduledTick: Boolean,
+        ): Boolean {
+            val profiles = context.widgetNewsProfiles()
+            if (profiles.isEmpty()) return false
+            val cache = preferences.currentNewsCategoryCache()
+            val newsDue = planSharedNewsCategories(
+                profiles = profiles,
+                cache = cache.envelope,
+                legacyRetryCategories = settings.pendingNewsRetryCategories,
+                nowMillis = nowMillis,
+                intervalMinutes = settings.updateIntervalMinutes,
+                dueOnly = true,
+                retryAttempt = false,
+                interruptedLegacyRefresh = settings.newsRefreshing,
+            ).isNotEmpty()
+            val weatherDue = settings.isWeatherRefreshDue(nowMillis, scheduledTick)
+            val widgetIds = AppWidgetManager.getInstance(context)
+                .getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java))
+            val scopedWeatherDue = widgetIds.any { id ->
+                preferences.currentSettingsForWidget(id).isWeatherRefreshDue(nowMillis, scheduledTick)
+            }
+            return newsDue || weatherDue || scopedWeatherDue
+        }
+
         suspend fun schedulePeriodicFromSettings(context: Context) {
-            val settings = WidgetPreferences(context).currentSettings()
-            schedulePeriodic(context, settings.updateIntervalMinutes)
+            val preferences = WidgetPreferences(context)
+            val settings = preferences.currentSettings()
+            val profiles = context.widgetNewsProfiles()
+            if (profiles.isEmpty()) return
+            val interval = profiles.minOf { it.intervalMinutes }
+            schedulePeriodic(context, interval.coerceAtLeast(10L))
         }
 
         fun schedulePeriodic(context: Context, intervalMinutes: Long) {
@@ -799,7 +1093,7 @@ class RefreshWorker(
     }
 }
 
-private suspend fun Context.widgetNewsProfiles() = WidgetPreferences(this).widgetNewsProfiles(
+internal suspend fun Context.widgetNewsProfiles() = WidgetPreferences(this).widgetNewsProfiles(
     AppWidgetManager.getInstance(this).getAppWidgetIds(ComponentName(this, YWidgetReceiver::class.java)),
 )
 
@@ -890,6 +1184,32 @@ internal data class WeatherTarget(
     val longitude: Double,
     val label: String?,
 )
+
+private data class WeatherOwnerRequirement(
+    val token: String,
+    val appWidgetId: Int?,
+    val incarnation: String?,
+    val revision: Long,
+    val settings: WidgetSettings,
+    val force: Boolean,
+)
+
+private data class ResolvedWeatherRequirement(
+    val requirement: WeatherOwnerRequirement,
+    val requestKey: String,
+    val target: WeatherTarget,
+    val lastFetchedAtMillis: Long,
+)
+
+private data class WeatherRefreshSummary(
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val retry: Boolean = false,
+)
+
+private fun normalizeGeocodeQuery(value: String): String =
+    Normalizer.normalize(value.trim(), Normalizer.Form.NFKC).split(Regex("\\s+")).filter(String::isNotBlank)
+        .joinToString(" ").lowercase(Locale.ROOT)
 
 internal fun selectCurrentWeatherTarget(
     locationPermissionGranted: Boolean,

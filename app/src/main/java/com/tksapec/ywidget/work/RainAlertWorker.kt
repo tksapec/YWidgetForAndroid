@@ -28,15 +28,19 @@ import com.google.android.gms.tasks.CancellationTokenSource
 import com.tksapec.ywidget.BuildConfig
 import com.tksapec.ywidget.data.RAIN_CENTER_PROBE_ID
 import com.tksapec.ywidget.data.RainAlertWriteGuard
+import com.tksapec.ywidget.data.SharedRainAcquisitionCoordinator
+import com.tksapec.ywidget.data.RainFetchDemand
 import com.tksapec.ywidget.data.RainObservation
 import com.tksapec.ywidget.data.RainObservationType
 import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
+import com.tksapec.ywidget.data.ManualRefreshRequest
 import com.tksapec.ywidget.data.buildRainProbePoints
 import com.tksapec.ywidget.data.evaluateRainAlert
 import com.tksapec.ywidget.data.freshLocationTimestampOrNull
 import com.tksapec.ywidget.data.shouldRetryTransientFailure
+import com.tksapec.ywidget.data.rainRequestKey
 import com.tksapec.ywidget.network.YahooRainClient
 import com.tksapec.ywidget.network.YahooRainHttpException
 import com.tksapec.ywidget.network.YahooRainParseException
@@ -71,87 +75,184 @@ class RainAlertWorker(
 
     private suspend fun doWorkSerialized(): Result {
         val preferences = WidgetPreferences(applicationContext)
-        if (!hasPlacedWidgets(applicationContext)) {
+        val manager = AppWidgetManager.getInstance(applicationContext)
+        val component = ComponentName(applicationContext, YWidgetReceiver::class.java)
+        val liveIds = manager.getAppWidgetIds(component).toSet()
+        if (liveIds.isEmpty()) {
             preferences.clearRainAlert()
-            return Result.success()
-        }
-
-        val settings = preferences.currentSettings()
-        if (!isRainAlertConfigured(settings)) {
-            preferences.clearRainAlert()
-            safeUpdateAll(applicationContext)
             return Result.success()
         }
 
         val clientId = BuildConfig.YAHOO_CLIENT_ID.trim()
+        val common = preferences.currentSettings()
         if (clientId.isBlank()) {
-            preferences.clearRainAlert(CLIENT_ID_MISSING_MESSAGE)
+            if (common.rainAlertEnabled) preferences.saveRainAlertError(CLIENT_ID_MISSING_MESSAGE)
             safeUpdateAll(applicationContext)
-            return Result.success()
+            return Result.failure()
         }
 
-        var writeGuard = RainAlertWriteGuard(settings.rainAlertGeneration)
         return try {
-            val guardedTarget = resolveGuardedRainTarget(settings, preferences)
-            if (guardedTarget == null) {
-                if (preferences.clearRainAlertIfGuard(writeGuard, LOCATION_UNAVAILABLE_MESSAGE)) {
-                    RainAlertExpiryWorker.cancel(applicationContext)
-                    safeUpdateAll(applicationContext)
+            val owners = mutableListOf<RainOwnerRequirement>()
+            val requestedScopes = inputData.getStringArray(SCOPES_INPUT_KEY)?.toSet().orEmpty()
+            val scopedRun = requestedScopes.isNotEmpty()
+            val widgetSettings = liveIds.sorted().map { id -> id to preferences.currentSettingsForWidget(id) }
+            val hasCommonRainConsumer = widgetSettings.any { (_, settings) -> !settings.personalizationEnabled }
+            if ((!scopedRun || COMMON_SCOPE in requestedScopes) &&
+                (hasCommonRainConsumer || scopedRun && COMMON_SCOPE in requestedScopes) && isRainAlertConfigured(common)) {
+                owners += RainOwnerRequirement(null, null, 0L, common)
+            }
+            widgetSettings.forEach { (id, settings) ->
+                val token = "${id}|${settings.widgetInstanceIncarnation}|${settings.widgetConfigRevision}"
+                if ((!scopedRun || token in requestedScopes) && isRainAlertConfigured(settings) && settings.personalizationEnabled) {
+                    owners += RainOwnerRequirement(id, settings.widgetInstanceIncarnation, settings.widgetConfigRevision, settings)
                 }
+            }
+            if (owners.isEmpty()) {
+                if (!scopedRun) preferences.clearRainAlert()
+                safeUpdateAll(applicationContext)
                 return Result.success()
             }
-            writeGuard = guardedTarget.guard
 
-            if (settings.weatherLocationMode == WeatherLocationMode.Current && !hasLocationPermission()) {
-                if (preferences.clearRainAlertIfGuard(writeGuard, LOCATION_UNAVAILABLE_MESSAGE)) {
-                    RainAlertExpiryWorker.cancel(applicationContext)
-                    safeUpdateAll(applicationContext)
+            val currentNeeded = owners.any { it.settings.weatherLocationMode == WeatherLocationMode.Current }
+            val currentTarget = if (currentNeeded && hasLocationPermission()) resolveLiveCurrentTarget() else null
+            val existing = preferences.currentSharedRainCache().envelope
+            val bindings = mutableListOf<com.tksapec.ywidget.data.SharedRainBinding>()
+            val demands = mutableListOf<com.tksapec.ywidget.data.RainFetchDemand>()
+            val currentRequestedKeys = mutableSetOf<String>()
+            owners.forEachIndexed { index, owner ->
+                val settings = owner.settings
+                val target = when (settings.weatherLocationMode) {
+                    WeatherLocationMode.Current -> selectRainTarget(
+                        settings, currentTarget, System.currentTimeMillis(), hasLocationPermission(),
+                    )
+                    WeatherLocationMode.Fixed -> {
+                        val latitude = settings.fixedLatitude
+                        val longitude = settings.fixedLongitude
+                        if (latitude != null && longitude != null) RainTarget(latitude, longitude)
+                        else settings.fixedLocationQuery.trim().takeIf { it.isNotBlank() }?.let { query ->
+                            withTimeoutOrNull(GEOCODE_TIMEOUT_MILLIS) { geocodeLocationName(query) }
+                                ?.let { address -> RainTarget(address.latitude, address.longitude) }
+                        }
+                    }
+                    WeatherLocationMode.Disabled -> null
                 }
-                return Result.success()
+                val key = target?.let { rainRequestKey(it.latitude, it.longitude) }
+                val unresolved = if (target == null) LOCATION_UNAVAILABLE_MESSAGE else null
+                bindings += com.tksapec.ywidget.data.SharedRainBinding(
+                    owner.widgetId, owner.incarnation, owner.revision, key, unresolvedError = unresolved,
+                )
+                if (target != null && key != null) {
+                    if (settings.weatherLocationMode == WeatherLocationMode.Current) currentRequestedKeys += key
+                    val last = existing.records.firstOrNull { it.requestKey == key }?.updatedAtMillis ?: 0L
+                    demands += com.tksapec.ywidget.data.RainFetchDemand(
+                        "owner-$index", key, target.latitude, target.longitude, last,
+                        force = inputData.getBoolean(FORCE_INPUT_KEY, false),
+                    )
+                }
             }
 
-            val points = buildRainProbePoints(guardedTarget.target.latitude, guardedTarget.target.longitude)
-            val observations = runInterruptibleNetworkCall {
-                YahooRainClient(clientId).fetch(points)
+            val generation = common.refreshGeneration
+            val existingByKey = existing.records.associateBy { it.requestKey }
+            val markedRecords = demands.map { demand ->
+                val old = existingByKey[demand.requestKey]
+                    ?: com.tksapec.ywidget.data.SharedRainRecord(demand.requestKey, com.tksapec.ywidget.data.RainAlertLevel.None.name)
+                old.copy(refreshing = true, refreshGeneration = generation)
             }
-            val evaluatedAt = System.currentTimeMillis()
-            if (!isRainObservationTimelineUsable(observations, evaluatedAt)) {
-                throw YahooRainParseException("Yahoo rain observation timestamp is stale or invalid")
+            val markedBindings = bindings.map { binding ->
+                if (binding.requestKey != null && demands.any { it.requestKey == binding.requestKey }) {
+                    binding.copy(refreshing = true, refreshGeneration = generation)
+                } else binding
             }
-            val alert = evaluateRainAlert(
-                observations = observations,
-                evaluatedAtMillis = evaluatedAt,
-            )
-            if (!preferences.saveRainAlert(alert, writeGuard)) {
-                return Result.success()
+            if (!preferences.saveSharedRainCache(markedRecords, markedBindings, generation)) return Result.success()
+            val outcomes = SharedRainAcquisitionCoordinator().fetchDue(demands, System.currentTimeMillis()) { lat, lon ->
+                if (rainRequestKey(lat, lon) in currentRequestedKeys && !hasLocationPermission()) {
+                    throw SecurityException("Location permission revoked")
+                }
+                val observations = runInterruptibleNetworkCall {
+                    YahooRainClient(clientId).fetch(buildRainProbePoints(lat, lon))
+                }
+                val evaluatedAt = System.currentTimeMillis()
+                if (!isRainObservationTimelineUsable(observations, evaluatedAt)) {
+                    throw YahooRainParseException("Yahoo rain observation timestamp is stale or invalid")
+                }
+                evaluateRainAlert(observations, evaluatedAt)
             }
 
-            if (alert.isActive) {
-                RainAlertExpiryWorker.schedule(applicationContext, alert)
-            } else {
-                RainAlertExpiryWorker.cancel(applicationContext)
+            var transientFailure = false
+            val outcomeKeys = outcomes.mapTo(mutableSetOf()) { it.requestKey }
+            val records = outcomes.map { outcome ->
+                val old = existingByKey[outcome.requestKey]
+                    ?: com.tksapec.ywidget.data.SharedRainRecord(outcome.requestKey, com.tksapec.ywidget.data.RainAlertLevel.None.name)
+                if (outcome.failure != null) {
+                    val retry = isTransientRainFailure(outcome.failure)
+                    transientFailure = transientFailure || retry
+                    old.copy(
+                        lastError = if (outcome.failure is SecurityException) LOCATION_UNAVAILABLE_MESSAGE
+                            else safeRainAlertErrorMessage(outcome.failure),
+                        retryPending = retry,
+                        refreshing = false,
+                        refreshGeneration = null,
+                    )
+                } else {
+                    val alert = outcome.value ?: com.tksapec.ywidget.data.RainAlertState(
+                        com.tksapec.ywidget.data.RainAlertLevel.None, updatedAtMillis = System.currentTimeMillis(),
+                    )
+                    com.tksapec.ywidget.data.SharedRainRecord(
+                        outcome.requestKey, alert.level.name, alert.minutesUntilRain, alert.rainAtMillis,
+                        alert.rainfallMmPerHour, alert.nearbyOnly, alert.updatedAtMillis,
+                    )
+                }
             }
+            val finalBindings = bindings.map { binding ->
+                if (binding.requestKey != null && demands.any { it.requestKey == binding.requestKey } &&
+                    binding.requestKey !in outcomeKeys) {
+                    binding.copy(
+                        unresolvedError = "今回の地域取得上限に達しました。次回の更新で再試行します。",
+                        retryPending = true,
+                        refreshing = false,
+                        refreshGeneration = null,
+                    )
+                } else binding.copy(refreshing = false, refreshGeneration = null)
+            }
+            val nowLive = manager.getAppWidgetIds(component).toSet()
+            val retainedBindings = finalBindings.filter { binding ->
+                val id = binding.appWidgetId ?: return@filter true
+                if (id !in nowLive) return@filter false
+                val settings = preferences.currentSettingsForWidget(id)
+                settings.widgetInstanceIncarnation == binding.incarnation &&
+                    settings.widgetConfigRevision == binding.configRevision
+            }
+            if (!preferences.saveSharedRainCache(records, retainedBindings, generation)) return Result.success()
+
+            val expiries = preferences.currentSharedRainCache().envelope.records.mapNotNull { record ->
+                val state = com.tksapec.ywidget.data.RainAlertState(
+                    com.tksapec.ywidget.data.RainAlertLevel.fromName(record.level), record.minutesUntilRain,
+                    record.rainAtMillis, record.rainfallMmPerHour, record.nearbyOnly, record.updatedAtMillis,
+                )
+                com.tksapec.ywidget.data.rainAlertExpiryAtMillis(state)
+            }
+            if (expiries.isEmpty()) RainAlertExpiryWorker.cancel(applicationContext)
+            else RainAlertExpiryWorker.scheduleAt(applicationContext, expiries.min())
             safeUpdateAll(applicationContext)
-            Result.success()
+            if (transientFailure && shouldRetryTransientFailure(true, runAttemptCount)) Result.retry()
+            else Result.success()
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             Log.w(TAG, "Yahoo rain refresh failed (${error.javaClass.simpleName})")
-            val savedError = preferences.saveRainAlertError(
-                safeRainAlertErrorMessage(error),
-                writeGuard,
-            )
-            if (savedError) safeUpdateAll(applicationContext)
-            if (savedError && error is YahooRainHttpException && !isTransientRainFailure(error)) {
-                cancelPolling(applicationContext)
-            }
-            if (shouldRetryTransientFailure(isTransientRainFailure(error), runAttemptCount)) {
-                Result.retry()
-            } else {
-                Result.failure()
-            }
+            if (error is YahooRainHttpException && !isTransientRainFailure(error)) cancelPolling(applicationContext)
+            safeUpdateAll(applicationContext)
+            if (shouldRetryTransientFailure(isTransientRainFailure(error), runAttemptCount)) Result.retry()
+            else Result.failure()
         }
     }
+
+    private data class RainOwnerRequirement(
+        val widgetId: Int?,
+        val incarnation: String?,
+        val revision: Long,
+        val settings: WidgetSettings,
+    )
 
     private suspend fun resolveGuardedRainTarget(
         settings: WidgetSettings,
@@ -315,19 +416,21 @@ class RainAlertWorker(
         private const val GEOCODE_TIMEOUT_MILLIS = 8_000L
         private const val CLIENT_ID_MISSING_MESSAGE = "Yahoo Client ID未設定"
         private const val LOCATION_UNAVAILABLE_MESSAGE = "雨予報用の位置情報を取得できません"
+        private const val FORCE_INPUT_KEY = "force_rain_refresh"
+        private const val SCOPES_INPUT_KEY = "rain_request_scopes"
+        private const val COMMON_SCOPE = "common"
 
         suspend fun scheduleFromSettings(context: Context) {
             rainAlertScheduleCoordinator.runSerialized {
                 val preferences = WidgetPreferences(context)
                 val settings = preferences.currentSettings()
-                if (!hasPlacedWidgets(context) || !isRainAlertConfigured(settings)) {
+                if (!hasPlacedWidgets(context) || !hasAnyConfiguredRain(context, preferences)) {
                     cancelInternal(context)
-                    preferences.clearRainAlert()
                     return@runSerialized
                 }
                 if (BuildConfig.YAHOO_CLIENT_ID.isBlank()) {
                     cancelInternal(context)
-                    preferences.clearRainAlert(CLIENT_ID_MISSING_MESSAGE)
+                    recordClientIdMissing(context, preferences)
                     return@runSerialized
                 }
                 scheduleInternal(context)
@@ -338,18 +441,32 @@ class RainAlertWorker(
             return rainAlertScheduleCoordinator.runSerialized {
                 val preferences = WidgetPreferences(context)
                 val settings = preferences.currentSettings()
-                if (!hasPlacedWidgets(context) || !isRainAlertConfigured(settings)) {
+                if (!hasPlacedWidgets(context) || !hasAnyConfiguredRain(context, preferences)) {
                     cancelInternal(context)
-                    preferences.clearRainAlert()
                     return@runSerialized false
                 }
                 if (BuildConfig.YAHOO_CLIENT_ID.isBlank()) {
                     cancelInternal(context)
-                    preferences.clearRainAlert(CLIENT_ID_MISSING_MESSAGE)
+                    recordClientIdMissing(context, preferences)
                     return@runSerialized false
                 }
                 scheduleInternal(context)
-                enqueueImmediateInternal(context)
+                enqueueImmediateInternal(context, force = true)
+                true
+            }
+        }
+
+        suspend fun enqueueManualRequests(context: Context, requests: List<ManualRefreshRequest>): Boolean {
+            val rainRequests = requests.filter { it.rainAlert }
+            if (rainRequests.isEmpty()) return false
+            return rainAlertScheduleCoordinator.runSerialized {
+                if (!hasPlacedWidgets(context)) return@runSerialized false
+                if (BuildConfig.YAHOO_CLIENT_ID.isBlank()) return@runSerialized false
+                val scopes = rainRequests.map { request ->
+                    val id = request.appWidgetId ?: return@map COMMON_SCOPE
+                    "$id|${request.incarnation}|${request.configRevision}"
+                }.distinct().toTypedArray()
+                enqueueImmediateInternal(context, force = true, scopes = scopes)
                 true
             }
         }
@@ -393,11 +510,11 @@ class RainAlertWorker(
             ).await()
         }
 
-        private suspend fun enqueueImmediateInternal(context: Context) {
+        private suspend fun enqueueImmediateInternal(context: Context, force: Boolean, scopes: Array<String>? = null) {
             WorkManager.getInstance(context).enqueueUniqueWork(
                 UNIQUE_IMMEDIATE_WORK,
-                ExistingWorkPolicy.REPLACE,
-                immediateRequest(),
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                immediateRequest(force = force, scopes = scopes),
             ).await()
         }
 
@@ -408,10 +525,43 @@ class RainAlertWorker(
             RainAlertExpiryWorker.cancel(context)
         }
 
-        private fun immediateRequest() = OneTimeWorkRequestBuilder<RainAlertWorker>()
+        private fun immediateRequest(force: Boolean, scopes: Array<String>? = null) = OneTimeWorkRequestBuilder<RainAlertWorker>()
+            .setInputData(androidx.work.Data.Builder().putBoolean(FORCE_INPUT_KEY, force)
+                .apply { if (scopes != null) putStringArray(SCOPES_INPUT_KEY, scopes.map { it as String? }.toTypedArray()) }.build())
             .setConstraints(networkConstraints())
             .setBackoffCriteria(BackoffPolicy.LINEAR, BACKOFF_MINUTES, TimeUnit.MINUTES)
             .build()
+
+        private suspend fun hasAnyConfiguredRain(context: Context, preferences: WidgetPreferences): Boolean {
+            if (isRainAlertConfigured(preferences.currentSettings())) return true
+            val manager = AppWidgetManager.getInstance(context)
+            val ids = manager.getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java))
+            return ids.any { id -> isRainAlertConfigured(preferences.currentSettingsForWidget(id)) }
+        }
+
+        private suspend fun recordClientIdMissing(context: Context, preferences: WidgetPreferences) {
+            val common = preferences.currentSettings()
+            if (isRainAlertConfigured(common)) preferences.clearRainAlert(CLIENT_ID_MISSING_MESSAGE)
+            val manager = AppWidgetManager.getInstance(context)
+            val ids = manager.getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java))
+            val bindings = buildList {
+                ids.forEach { id ->
+                val settings = preferences.currentSettingsForWidget(id)
+                if (settings.personalizationEnabled && isRainAlertConfigured(settings)) {
+                    add(com.tksapec.ywidget.data.SharedRainBinding(
+                        appWidgetId = id,
+                        incarnation = settings.widgetInstanceIncarnation,
+                        configRevision = settings.widgetConfigRevision,
+                        requestKey = null,
+                        unresolvedError = CLIENT_ID_MISSING_MESSAGE,
+                    ))
+                }
+                }
+            }
+            if (bindings.isNotEmpty()) {
+                preferences.saveSharedRainCache(emptyList(), bindings, common.refreshGeneration)
+            }
+        }
 
         private fun networkConstraints(): Constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)

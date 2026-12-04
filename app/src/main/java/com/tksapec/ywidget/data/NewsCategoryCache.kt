@@ -13,6 +13,8 @@ data class NewsCategoryCacheRecord(
     val lastError: String? = null,
     val retryPending: Boolean = false,
     val unresolvedFailure: Boolean = false,
+    val refreshing: Boolean = false,
+    val refreshGeneration: Long? = null,
 )
 
 @Serializable
@@ -39,12 +41,13 @@ internal fun decodeNewsCategoryCache(
     legacyNews: List<NewsItem>,
     json: Json,
 ): NewsCategoryCacheRead {
-    if (raw.isNullOrBlank()) {
+    if (raw == null) {
         return NewsCategoryCacheRead(migrateLegacyNewsCategoryCache(legacyNews), writable = true)
     }
     if (raw.toByteArray(Charsets.UTF_8).size > MAX_PERSISTED_NEWS_JSON_BYTES) {
         return NewsCategoryCacheRead(migrateLegacyNewsCategoryCache(legacyNews), writable = false)
     }
+    if (raw.isBlank()) return NewsCategoryCacheRead(migrateLegacyNewsCategoryCache(legacyNews), writable = true)
     val envelope = runCatching { json.decodeFromString<NewsCategoryCacheEnvelope>(raw) }.getOrNull()
         ?: return NewsCategoryCacheRead(migrateLegacyNewsCategoryCache(legacyNews), writable = false)
     if (!isValidNewsCategoryCache(envelope)) {
@@ -71,6 +74,7 @@ internal fun isValidNewsCategoryCache(envelope: NewsCategoryCacheEnvelope): Bool
     return envelope.records.all { record ->
         NewsCategory.entries.any { it.name == record.categoryName } &&
             record.successAtMillis >= 0L &&
+            (record.refreshGeneration == null || record.refreshGeneration >= 0L) &&
             record.items.size <= MAX_PERSISTED_NEWS_ITEMS &&
             record.items.all { item ->
                 item.sourceCategoryName == record.categoryName &&
@@ -102,31 +106,42 @@ internal fun migrateLegacyNewsCategoryCache(legacyNews: List<NewsItem>): NewsCat
 internal fun boundNewsCategoryCache(envelope: NewsCategoryCacheEnvelope): NewsCategoryCacheEnvelope {
     val input = envelope.records.associateBy { it.categoryName }
     val used = mutableMapOf<String, Int>()
-    var remaining = MAX_PERSISTED_NEWS_ITEMS
-    var index = 0
-    val selected = mutableListOf<NewsItem>()
-    while (remaining > 0) {
+    val selected = NewsCategory.entries.associate { it.name to mutableListOf<NewsItem>() }
+    fun fits(): Boolean {
+        val candidate = NewsCategoryCacheEnvelope(records = NewsCategory.entries.mapNotNull { category ->
+            input[category.name]?.let { it.copy(items = selected.getValue(category.name).toList()) }
+        })
+        return selected.values.sumOf { it.size } <= MAX_PERSISTED_NEWS_ITEMS &&
+            runCatching { cacheJson.encodeToString(candidate).toByteArray(Charsets.UTF_8).size <= MAX_PERSISTED_NEWS_JSON_BYTES }
+                .getOrDefault(false)
+    }
+    var accepted = 0
+    while (accepted < MAX_PERSISTED_NEWS_ITEMS) {
         var added = false
         for (category in NewsCategory.entries) {
             val record = input[category.name] ?: continue
             val next = used[category.name] ?: 0
             val item = record.items.getOrNull(next) ?: continue
-            selected += item
+            selected.getValue(category.name).add(item)
+            if (!fits()) {
+                selected.getValue(category.name).removeAt(selected.getValue(category.name).lastIndex)
+                continue
+            }
             used[category.name] = next + 1
-            remaining--
+            accepted++
             added = true
-            if (remaining == 0) break
+            if (accepted == MAX_PERSISTED_NEWS_ITEMS) break
         }
         if (!added) break
-        index++
-        if (index > MAX_PERSISTED_NEWS_ITEMS) break
     }
     return NewsCategoryCacheEnvelope(
         records = NewsCategory.entries.mapNotNull { category ->
-            input[category.name]?.let { record -> record.copy(items = selected.filter { it.sourceCategoryName == category.name }) }
+            input[category.name]?.let { record -> record.copy(items = selected.getValue(category.name).toList()) }
         },
     )
 }
+
+private val cacheJson = Json { encodeDefaults = true }
 
 internal fun projectNewsForCategories(
     categories: Set<NewsCategory>,
@@ -161,7 +176,7 @@ internal fun planSharedNewsCategories(
     if (effectiveCategories.isEmpty()) return emptySet()
     val cacheByCategory = cache.records.associateBy { NewsCategory.fromName(it.categoryName) }
     val retryable = effectiveCategories.filterTo(mutableSetOf()) { category ->
-        category in legacyRetryCategories || cacheByCategory[category]?.retryPending == true
+        category in legacyRetryCategories || cacheByCategory[category]?.retryPending == true || cacheByCategory[category]?.refreshing == true
     }
     if (retryAttempt) {
         return when {
@@ -171,15 +186,60 @@ internal fun planSharedNewsCategories(
         }
     }
     if (!dueOnly) return orderedNewsCategories(effectiveCategories).toSet()
-    val freshnessMillis = intervalMinutes.coerceAtLeast(1L).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
     val due = effectiveCategories.filter { category ->
         val record = cacheByCategory[category]
-        category in legacyRetryCategories || record?.retryPending == true ||
+        (category in legacyRetryCategories || record?.retryPending == true || record?.refreshing == true ||
             record == null || record.successAtMillis <= 0L || record.successAtMillis > nowMillis ||
-            nowMillis - record.successAtMillis >= freshnessMillis
+            profiles.asSequence().filter { category in it.categories }.any { profile ->
+                val freshnessMillis = profile.intervalMinutes.coerceAtLeast(1L)
+                    .coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
+                nowMillis - record.successAtMillis >= freshnessMillis
+            })
     }
     return orderedNewsCategories(due.toSet()).toSet()
 }
+
+internal fun projectNewsStatusForCategories(
+    categories: Set<NewsCategory>,
+    envelope: NewsCategoryCacheEnvelope,
+    legacyRetryCategories: Set<NewsCategory>,
+    legacyFailureCategories: Set<NewsCategory>,
+    legacyRefreshing: Boolean,
+): NewsCategoryProjectionStatus {
+    val records = envelope.records.associateBy { NewsCategory.fromName(it.categoryName) }
+    val selected = orderedNewsCategories(categories)
+    val refreshing = selected.any { records[it]?.refreshing == true } ||
+        (envelope.records.isEmpty() && legacyRefreshing && selected.isNotEmpty())
+    val retry = selected.filterTo(mutableSetOf()) { category ->
+        records[category]?.retryPending ?: (category in legacyRetryCategories)
+    }
+    val failures = selected.filterTo(mutableSetOf()) { category ->
+        records[category]?.unresolvedFailure ?: (category in legacyFailureCategories)
+    }
+    val successTimes = selected.mapNotNull { records[it]?.successAtMillis?.takeIf { time -> time > 0L } }
+    val updatedAt = successTimes.minOrNull() ?: 0L
+    val lastError = selected.firstNotNullOfOrNull { records[it]?.lastError }
+    return NewsCategoryProjectionStatus(
+        refreshing = refreshing,
+        retryCategories = retry,
+        failureCategories = failures,
+        updatedAtMillis = updatedAt,
+        lastError = lastError,
+        allSelectedFresh = selected.isNotEmpty() && selected.all { category ->
+            val timestamp = records[category]?.successAtMillis ?: 0L
+            timestamp > 0L
+        },
+    )
+}
+
+internal data class NewsCategoryProjectionStatus(
+    val refreshing: Boolean,
+    val retryCategories: Set<NewsCategory>,
+    val failureCategories: Set<NewsCategory>,
+    val updatedAtMillis: Long,
+    val lastError: String?,
+    val allSelectedFresh: Boolean,
+)
 
 internal fun orderedNewsCategories(categories: Set<NewsCategory>): List<NewsCategory> =
     NewsCategory.entries.filter { it in categories }

@@ -61,6 +61,12 @@ data class WidgetSettings(
     val widgetInstanceId: Int? = null,
     val widgetInstanceIncarnation: String? = null,
     val widgetConfigRevision: Long = 0L,
+    val weatherLocationModeOverride: WeatherLocationMode? = null,
+    val fixedLocationQueryOverride: String? = null,
+    val rainAlertEnabledOverride: Boolean? = null,
+    val updateIntervalMinutesOverride: Long? = null,
+    val rainAlertRetryPending: Boolean = false,
+    val rainAlertRefreshing: Boolean = false,
 )
 
 enum class RefreshResult(val label: String) {
