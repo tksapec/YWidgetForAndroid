@@ -103,7 +103,7 @@ class YWidget : GlanceAppWidget() {
             )
         } else storedSettings
         provideContent {
-            YWidgetContent(settings = settings)
+            YWidgetContent(settings = settings, appWidgetId = appWidgetId)
         }
     }
 }
@@ -177,7 +177,7 @@ internal suspend fun performWidgetUpdate(
 internal const val WIDGET_UPDATE_ERROR_MESSAGE = "ウィジェット更新失敗"
 
 @Composable
-private fun YWidgetContent(settings: WidgetSettings) {
+private fun YWidgetContent(settings: WidgetSettings, appWidgetId: Int) {
     val style = settings.displayStyle
     val compactVerticalSpacing = shouldUseCompactVerticalSpacing(LocalSize.current.height.value)
     val now = System.currentTimeMillis()
@@ -192,12 +192,12 @@ private fun YWidgetContent(settings: WidgetSettings) {
                 vertical = if (compactVerticalSpacing) 2.dp else (8 + style.verticalPaddingDp).dp,
             ),
     ) {
-        Header(settings, now)
+        Header(settings, now, appWidgetId)
         Spacer(GlanceModifier.height(if (compactVerticalSpacing) 1.dp else 4.dp))
         Divider()
         if (rainDisplay != null) {
             Spacer(GlanceModifier.height(if (compactVerticalSpacing) 1.dp else 4.dp))
-            RainAlertBar(rainDisplay, compactVerticalSpacing)
+            RainAlertBar(rainDisplay, compactVerticalSpacing, appWidgetId, settings.widgetInstanceIncarnation)
             Spacer(GlanceModifier.height(if (compactVerticalSpacing) 1.dp else 4.dp))
         } else {
             Spacer(GlanceModifier.height(if (compactVerticalSpacing) 1.dp else 2.dp))
@@ -211,13 +211,13 @@ private fun YWidgetContent(settings: WidgetSettings) {
 }
 
 @Composable
-private fun Header(settings: WidgetSettings, now: Long) {
+private fun Header(settings: WidgetSettings, now: Long, appWidgetId: Int) {
     Row(
         modifier = GlanceModifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         HeaderTitle(settings)
-        WeatherText(settings, now)
+        WeatherText(settings, now, appWidgetId)
 
         Text(
             text = "\u21BB",
@@ -255,14 +255,21 @@ private fun RowScope.HeaderTitle(settings: WidgetSettings) {
 }
 
 @Composable
-private fun WeatherText(settings: WidgetSettings, now: Long) {
+private fun WeatherText(settings: WidgetSettings, now: Long, appWidgetId: Int) {
     val display = weatherDisplay(settings, now) ?: return
+    val context = LocalContext.current
+    val currentPermission = settings.weatherLocationMode != WeatherLocationMode.Current ||
+        context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+        context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     Text(
         text = display.text,
-        modifier = GlanceModifier.padding(end = 8.dp).clickable(actionStartActivity(
-            intent = Intent(LocalContext.current, com.tksapec.ywidget.MainActivity::class.java),
+        modifier = GlanceModifier.padding(end = 8.dp).let { base -> if (currentPermission) base.clickable(actionStartActivity(
+            intent = Intent(LocalContext.current, com.tksapec.ywidget.MainActivity::class.java)
+                .putExtra("com.tksapec.ywidget.EXTRA_WIDGET_ID", appWidgetId)
+                .putExtra("com.tksapec.ywidget.EXTRA_WIDGET_INCARNATION", settings.widgetInstanceIncarnation)
+                .putExtra("com.tksapec.ywidget.EXTRA_DETAIL", if (settings.rainAlertEnabled && rainAlertDisplay(settings, now) != null) "rain" else "weather"),
             parameters = actionParametersOf(),
-        )),
+        )) else base },
         style = TextStyle(
             color = ColorProvider(if (display.isWarning) Color(0xFFFFC268) else Color(0xFFE4E4E4)),
             fontSize = display.fontSizeSp.sp,
@@ -412,7 +419,7 @@ internal fun rainAlertUsesDarkForeground(level: RainAlertLevel, isHeavy: Boolean
     !isHeavy && (level == RainAlertLevel.Soon || level == RainAlertLevel.Watch)
 
 @Composable
-private fun RainAlertBar(display: RainAlertDisplay, compactVerticalSpacing: Boolean) {
+private fun RainAlertBar(display: RainAlertDisplay, compactVerticalSpacing: Boolean, appWidgetId: Int, incarnation: String?) {
     val background = when {
         display.isHeavy -> Color(0xFFC62828)
         display.level == RainAlertLevel.Raining -> Color(0xFFC62828)
@@ -429,6 +436,13 @@ private fun RainAlertBar(display: RainAlertDisplay, compactVerticalSpacing: Bool
     Row(
         modifier = GlanceModifier
             .fillMaxWidth()
+            .clickable(actionStartActivity(
+                intent = Intent(LocalContext.current, com.tksapec.ywidget.MainActivity::class.java)
+                    .putExtra("com.tksapec.ywidget.EXTRA_WIDGET_ID", appWidgetId)
+                    .putExtra("com.tksapec.ywidget.EXTRA_WIDGET_INCARNATION", incarnation)
+                    .putExtra("com.tksapec.ywidget.EXTRA_DETAIL", "rain"),
+                parameters = actionParametersOf(),
+            ))
             .background(ColorProvider(background))
             .cornerRadius(7.dp)
             .padding(horizontal = 8.dp, vertical = if (compactVerticalSpacing) 2.dp else 4.dp),
@@ -541,7 +555,7 @@ private fun ColumnScope.NewsList(settings: WidgetSettings, now: Long) {
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = emptyNewsText(settings, now),
+                text = if (settings.newsFilteredEmpty) "条件に一致する記事がありません" else emptyNewsText(settings, now),
                 style = TextStyle(
                     color = ColorProvider(Color(0xFFE4E4E4)),
                     fontSize = 13.sp,
@@ -555,7 +569,7 @@ private fun ColumnScope.NewsList(settings: WidgetSettings, now: Long) {
     LazyColumn(modifier = modifier) {
         items(news) { item ->
             Text(
-                text = "\u30FB${item.title}",
+                text = "${if (settings.newsNewUrls.contains(item.url)) "NEW · " else "\u30FB"}${item.title}",
                 modifier = GlanceModifier
                     .fillMaxWidth()
                     .padding(vertical = if (shouldUseCompactVerticalSpacing(LocalSize.current.height.value)) {
@@ -740,6 +754,15 @@ class OpenUrlAction : ActionCallback {
     ) {
         val url = parameters[UrlParameterKey] ?: return
         if (!isAllowedExternalUrl(url)) return
+        try {
+            val id = GlanceAppWidgetManager(context).getAppWidgetId(glanceId)
+            val settings = WidgetPreferences(context).currentSettingsForWidget(id)
+            if (settings.newsManagementEnabled) WidgetPreferences(context).setManagedNewsState(url, readState = true)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Keep opening the RSS link available when local history cannot be saved.
+        }
         context.openYahooUrlWithFallback(url)
     }
 }

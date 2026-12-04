@@ -1062,6 +1062,7 @@ private data class WeatherOwnerRequirement(
     val bindingFingerprint: String,
     val force: Boolean,
     val forecastRequested: Boolean = false,
+    val forecastIntervalMinutes: Long = 60L,
 )
 
 
@@ -1127,7 +1128,10 @@ internal suspend fun executeWeatherRefresh(
         // current-weather owner identity. Preserve demand from any consumer.
         first.copy(settings = first.settings.copy(
             weatherForecastEnabled = sameOwner.any { it.settings.weatherForecastEnabled },
-        ), force = sameOwner.any { it.force }, forecastRequested = sameOwner.any { it.settings.weatherForecastEnabled })
+            updateIntervalMinutes = sameOwner.minOf { it.settings.updateIntervalMinutes },
+        ), force = sameOwner.any { it.force }, forecastRequested = sameOwner.any { it.settings.weatherForecastEnabled },
+            forecastIntervalMinutes = sameOwner.filter { it.settings.weatherForecastEnabled }
+                .minOfOrNull { it.settings.updateIntervalMinutes } ?: Long.MAX_VALUE)
     }.filter { requirement ->
         requirement.settings.weatherEnabled && requirement.settings.weatherLocationMode != WeatherLocationMode.Disabled
     }
@@ -1312,12 +1316,16 @@ internal suspend fun executeWeatherRefresh(
     val forecastItems = resolved.filter { it.requirement.forecastRequested || it.requirement.settings.weatherForecastEnabled }
     val forecastGroups = forecastItems.groupBy { weatherForecastRequestKey(it.target.latitude, it.target.longitude) }
     val forecastErrors = mutableMapOf<String, String>()
+    forecastGroups.keys.forEach { key -> oldResults[key]?.lastError?.let { forecastErrors[key] = it } }
     val forecastRequests = forecastGroups.mapNotNull { (key, owners) ->
         val old = oldResults[key]
         val fetchedAt = old?.forecast?.fetchedAtMillis ?: 0L
+        val attemptAt = old?.forecastAttemptAtMillis ?: 0L
         val due = owners.any { owner ->
-            owner.requirement.force || fetchedAt <= 0L || fetchedAt > now ||
-                now - fetchedAt >= owner.requirement.settings.updateIntervalMinutes.coerceAtLeast(1L) * 60_000L
+            val interval = owner.requirement.forecastIntervalMinutes.coerceAtLeast(1L) * 60_000L
+            owner.requirement.force || old?.forecastRetryPending == true ||
+                if (old?.forecast == null) attemptAt <= 0L || attemptAt > now || now - attemptAt >= interval
+                else fetchedAt <= 0L || fetchedAt > now || now - fetchedAt >= interval
         }
         if (!due) null else key to owners
     }.sortedWith(compareBy<Pair<String, List<ResolvedWeatherRequirement>>> { (_, owners) ->
@@ -1326,27 +1334,39 @@ internal suspend fun executeWeatherRefresh(
     }.thenBy { it.first })
     for ((key, owners) in forecastRequests.take(16)) {
         try {
-            val point = owners.first()
+            // Recheck permission immediately before sending coordinates. A fixed-location
+            // consumer at the same coordinates remains a valid independent owner.
+            val permittedOwners = owners.filter { owner ->
+                owner.requirement.settings.weatherLocationMode != WeatherLocationMode.Current || hasLocationPermission()
+            }
+            if (permittedOwners.isEmpty()) throw SecurityException(LOCATION_PERMISSION_DENIED_MESSAGE)
+            val point = permittedOwners.first()
+            if (point.requirement.settings.weatherForecastEnabled.not()) throw CancellationException("Forecast opt-in changed")
             val forecast = fetchForecast(point.target.latitude, point.target.longitude)
             require(com.tksapec.ywidget.data.isValidWeatherForecast(forecast))
             updatedResults[key] = SharedWeatherResultRecord(
                 requestKey = key,
                 fetchedAtMillis = forecast.fetchedAtMillis,
                 forecast = forecast,
+                forecastAttemptAtMillis = fetchCompletedAtMillis(),
+                forecastRetryPending = false,
             )
         } catch (error: CancellationException) {
-            preferences.clearSharedWeatherRefreshing(expectedGeneration)
+            withContext(NonCancellable) { preferences.clearSharedWeatherRefreshing(expectedGeneration) }
             throw error
         } catch (error: Exception) {
             val message = userFacingWeatherErrorMessage(error)
             forecastErrors[key] = message
             val old = oldResults[key]
+            val retryAllowed = isTransientFailure(error) && shouldRetryTransientFailure(true, runAttemptCount)
+            forecastErrors[key] = message
             updatedResults[key] = (old ?: SharedWeatherResultRecord(key)).copy(
                 lastError = message,
                 refreshing = false,
                 refreshGeneration = null,
+                forecastAttemptAtMillis = fetchCompletedAtMillis(),
+                forecastRetryPending = retryAllowed,
             )
-            val retryAllowed = isTransientFailure(error) && shouldRetryTransientFailure(true, runAttemptCount)
             if (retryAllowed) {
                 retry = true
                 retryOwnerTokens += owners.map { it.requirement.token }

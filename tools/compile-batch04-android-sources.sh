@@ -58,6 +58,7 @@ classpath="$android_jar:$temp/generated-classes:$project_runtime_cp:$dependency_
 compiler_cp="$compiler:$stdlib:$script_runtime:$reflect:$trove:$annotations:$coroutines"
 core_sources=(
   app/src/main/java/com/tksapec/ywidget/data/Models.kt
+  app/src/main/java/com/tksapec/ywidget/data/NewsManagement.kt
   app/src/main/java/com/tksapec/ywidget/data/WeatherForecast.kt
   app/src/main/java/com/tksapec/ywidget/data/RainAlert.kt
   app/src/main/java/com/tksapec/ywidget/data/RefreshPolicy.kt

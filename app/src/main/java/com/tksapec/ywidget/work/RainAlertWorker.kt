@@ -186,6 +186,7 @@ internal suspend fun executeRainRefresh(
                 timeline = alert.timeline,
                 predictedStartAtMillis = alert.predictedStartAtMillis,
                 predictedEndAtMillis = alert.predictedEndAtMillis,
+                nearbyRainForecast = alert.nearbyRainForecast,
             )
         }
     }

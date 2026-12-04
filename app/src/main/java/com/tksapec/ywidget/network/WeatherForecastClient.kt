@@ -50,6 +50,13 @@ class WeatherForecastClient(
         val codes = intArray(hourly["weather_code"], MAX_HOURS)
         val probabilities = intArray(hourly["precipitation_probability"], MAX_HOURS)
         if (hourTimes.isEmpty()) throw WeatherDataException("Weather hourly times are empty")
+        listOf(temperatures, codes, probabilities).filterNotNull().forEach {
+            if (it.size != hourTimes.size) throw WeatherDataException("Weather hourly fields do not align")
+        }
+        if (hourTimes.zipWithNext().any { (a, b) -> b <= a } ||
+            hourTimes.any { seconds -> secondsToMillis(seconds) !in (nowMillis - 2 * 3_600_000L)..(nowMillis + 26 * 3_600_000L) }) {
+            throw WeatherDataException("Weather hourly times are outside the accepted range")
+        }
         val hours = hourTimes.indices.map { index ->
             ForecastHour(
                 validAtMillis = secondsToMillis(hourTimes[index]),
@@ -64,6 +71,13 @@ class WeatherForecastClient(
         val max = doubleArray(daily["temperature_2m_max"], MAX_DAYS)
         val dayCodes = intArray(daily["weather_code"], MAX_DAYS)
         if (dayTimes.isEmpty()) throw WeatherDataException("Weather daily times are empty")
+        listOf(min, max, dayCodes).filterNotNull().forEach {
+            if (it.size != dayTimes.size) throw WeatherDataException("Weather daily fields do not align")
+        }
+        if (dayTimes.zipWithNext().any { (a, b) -> b <= a } ||
+            dayTimes.any { seconds -> secondsToMillis(seconds) !in (nowMillis - 2 * 86_400_000L)..(nowMillis + 8 * 86_400_000L) }) {
+            throw WeatherDataException("Weather daily times are outside the accepted range")
+        }
         val days = dayTimes.indices.map { index ->
             ForecastDay(
                 validAtMillis = secondsToMillis(dayTimes[index]),
@@ -73,8 +87,10 @@ class WeatherForecastClient(
             )
         }
         val snapshot = WeatherForecastSnapshot(nowMillis, zone, hours, days)
-        if (!isValidWeatherForecast(snapshot) || hours.any { it.validAtMillis > nowMillis + 9 * 86_400_000L } ||
-            days.any { it.validAtMillis > nowMillis + 9 * 86_400_000L }) throw WeatherDataException("Weather forecast values are outside the accepted range")
+        val hasUsableHourlyValue = hours.any { it.temperatureCelsius != null || it.weatherCode != null || it.precipitationProbabilityPercent != null }
+        val hasUsableDailyValue = days.any { it.minimumCelsius != null || it.maximumCelsius != null || it.weatherCode != null }
+        if (!isValidWeatherForecast(snapshot) || !hasUsableHourlyValue || !hasUsableDailyValue)
+            throw WeatherDataException("Weather forecast values are outside the accepted range")
         return snapshot
     }
 

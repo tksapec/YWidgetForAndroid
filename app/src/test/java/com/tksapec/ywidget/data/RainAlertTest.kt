@@ -8,6 +8,33 @@ import org.junit.Test
 
 class RainAlertTest {
     @Test
+    fun centerTimelineIsPreservedAndNearbySummaryDoesNotDependOnBoundedGraphPoints() {
+        val now = 1_000_000L
+        val neighbors = listOf("n", "ne", "e", "se", "s", "sw", "w", "nw")
+        val observations = buildList {
+            repeat(150) { index -> add(RainObservation(neighbors[index % neighbors.size], RainObservationType.Forecast,
+                now + 60_000L + index, if (index == 0) 1.0 else 0.0)) }
+            add(RainObservation("center", RainObservationType.Observation, now, 0.0))
+            add(RainObservation("center", RainObservationType.Forecast, now + 2 * 60_000L, 0.8))
+        }
+        val state = evaluateRainAlert(observations, now)
+        assertTrue(state.timeline.any { it.probeId == "center" && it.type == "Observation" })
+        assertTrue(state.timeline.any { it.probeId == "center" && it.type == "Forecast" })
+        assertEquals(true, state.nearbyRainForecast)
+        assertTrue(state.timeline.size <= 120)
+    }
+
+    @Test
+    fun incompleteNearbyCoverageIsUnknownRatherThanDry() {
+        val now = 2_000_000L
+        val state = evaluateRainAlert(listOf(
+            RainObservation("center", RainObservationType.Observation, now, 0.0),
+            RainObservation("n", RainObservationType.Forecast, now + 60_000L, 0.0),
+        ), now)
+        assertNull(state.nearbyRainForecast)
+    }
+
+    @Test
     fun centerForecastTimelineProducesBoundedStartAndEndWithoutUsingNearbyAsCenter() {
         val now = 1_000_000L
         val state = evaluateRainAlert(
@@ -84,7 +111,7 @@ class RainAlertTest {
                 obs(RAIN_CENTER_PROBE_ID, RainObservationType.Forecast, 10, 0.49),
                 obs("w", RainObservationType.Forecast, 10, 0.49),
             ),
-            evaluatedAtMillis = 10_000L,
+            evaluatedAtMillis = BASE_TIME,
         )
 
         assertEquals(RainAlertLevel.None, state.level)
@@ -96,7 +123,7 @@ class RainAlertTest {
             observations = listOf(
                 obs(RAIN_CENTER_PROBE_ID, RainObservationType.Observation, 0, 0.5),
             ),
-            evaluatedAtMillis = 10_000L,
+            evaluatedAtMillis = BASE_TIME,
         )
 
         assertEquals(RainAlertLevel.Raining, state.level)
@@ -110,7 +137,7 @@ class RainAlertTest {
     fun centerForecastAtFifteenMinutesIsImminent() {
         val state = evaluateRainAlert(
             observations = centerForecast(minutes = 15, rainfall = 1.2),
-            evaluatedAtMillis = 10_000L,
+            evaluatedAtMillis = BASE_TIME,
         )
 
         assertEquals(RainAlertLevel.Imminent, state.level)
@@ -123,7 +150,7 @@ class RainAlertTest {
     fun centerForecastAtThirtyMinutesIsSoon() {
         val state = evaluateRainAlert(
             observations = centerForecast(minutes = 30, rainfall = 2.0),
-            evaluatedAtMillis = 10_000L,
+            evaluatedAtMillis = BASE_TIME,
         )
 
         assertEquals(RainAlertLevel.Soon, state.level)
@@ -134,7 +161,7 @@ class RainAlertTest {
     fun centerForecastAtSixtyMinutesIsWatch() {
         val state = evaluateRainAlert(
             observations = centerForecast(minutes = 60, rainfall = 0.8),
-            evaluatedAtMillis = 10_000L,
+            evaluatedAtMillis = BASE_TIME,
         )
 
         assertEquals(RainAlertLevel.Watch, state.level)
@@ -148,7 +175,7 @@ class RainAlertTest {
                 obs(RAIN_CENTER_PROBE_ID, RainObservationType.Observation, 0, 0.0),
                 obs("w", RainObservationType.Forecast, 30, 1.5),
             ),
-            evaluatedAtMillis = 10_000L,
+            evaluatedAtMillis = BASE_TIME,
         )
 
         assertEquals(RainAlertLevel.Soon, state.level)
@@ -163,7 +190,7 @@ class RainAlertTest {
                 obs(RAIN_CENTER_PROBE_ID, RainObservationType.Observation, 0, 0.0),
                 obs("w", RainObservationType.Forecast, 35, 5.0),
             ),
-            evaluatedAtMillis = 10_000L,
+            evaluatedAtMillis = BASE_TIME,
         )
 
         assertEquals(RainAlertLevel.None, state.level)
@@ -177,7 +204,7 @@ class RainAlertTest {
                 obs(RAIN_CENTER_PROBE_ID, RainObservationType.Forecast, 50, 1.0),
                 obs("w", RainObservationType.Forecast, 10, 2.0),
             ),
-            evaluatedAtMillis = 10_000L,
+            evaluatedAtMillis = BASE_TIME,
         )
 
         assertEquals(RainAlertLevel.Imminent, state.level)
@@ -189,7 +216,7 @@ class RainAlertTest {
     fun centerObservationIsRequiredForEvaluation() {
         val state = evaluateRainAlert(
             observations = listOf(obs("w", RainObservationType.Forecast, 10, 2.0)),
-            evaluatedAtMillis = 10_000L,
+            evaluatedAtMillis = BASE_TIME,
         )
 
         assertEquals(RainAlertLevel.None, state.level)

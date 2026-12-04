@@ -33,4 +33,15 @@ class WeatherForecastClientTest {
             WeatherForecastClient().parse("""{"timezone":"\u0000","hourly":{"time":[1796342400]},"daily":{"time":[1796310000]}}""", 1_796_342_000_000L)
         }
     }
+
+    @Test
+    fun rejectsPastTimesMismatchedArraysAndEmptyValuesInsteadOfFreshCaching() {
+        val now = 1_796_342_000_000L
+        val old = """{"timezone":"UTC","hourly":{"time":[1790000000],"temperature_2m":[10]},"daily":{"time":[1790000000],"temperature_2m_min":[1]}}"""
+        val mismatched = """{"timezone":"UTC","hourly":{"time":[1796342400,1796346000],"temperature_2m":[10]},"daily":{"time":[1796310000],"weather_code":[0]}}"""
+        val empty = """{"timezone":"UTC","hourly":{"time":[1796342400],"temperature_2m":[null],"weather_code":[null]},"daily":{"time":[1796310000],"weather_code":[null]}}"""
+        assertThrows(WeatherDataException::class.java) { WeatherForecastClient().parse(old, now) }
+        assertThrows(WeatherDataException::class.java) { WeatherForecastClient().parse(mismatched, now) }
+        assertThrows(WeatherDataException::class.java) { WeatherForecastClient().parse(empty, now) }
+    }
 }

@@ -18,6 +18,8 @@ data class SharedWeatherResultRecord(
     val refreshing: Boolean = false,
     val refreshGeneration: Long? = null,
     val forecast: WeatherForecastSnapshot? = null,
+    val forecastAttemptAtMillis: Long = 0L,
+    val forecastRetryPending: Boolean = false,
 )
 
 @Serializable
@@ -56,6 +58,8 @@ data class ProjectedWeather(
     val lastError: String?,
     val forecast: WeatherForecastSnapshot? = null,
     val forecastError: String? = null,
+    val forecastAttemptAtMillis: Long = 0L,
+    val forecastRetryPending: Boolean = false,
 )
 
 internal fun weatherRequestKey(latitude: Double, longitude: Double): String {
@@ -144,6 +148,8 @@ internal fun projectSharedWeather(
         forecast = forecastResult?.forecast?.takeIf { it.fetchedAtMillis > 0L && it.fetchedAtMillis <= nowMillis &&
             nowMillis - it.fetchedAtMillis <= SHARED_FORECAST_TTL_MILLIS },
         forecastError = binding.forecastError ?: forecastResult?.lastError,
+        forecastAttemptAtMillis = forecastResult?.forecastAttemptAtMillis ?: 0L,
+        forecastRetryPending = forecastResult?.forecastRetryPending == true,
     )
 }
 

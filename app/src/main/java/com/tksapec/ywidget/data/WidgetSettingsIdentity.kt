@@ -2,17 +2,14 @@ package com.tksapec.ywidget.data
 
 /** Stable semantic identity shared by storage projection and refresh owners. */
 internal fun effectiveWeatherSettingsFingerprint(settings: WidgetSettings): String = listOf(
-    settings.weatherLocationMode.name, settings.fixedLocationQuery.trim(),
-    settings.fixedLatitude?.toString().orEmpty(), settings.fixedLongitude?.toString().orEmpty(),
+    settings.weatherLocationMode.name,
+    settings.fixedLocationQuery.takeIf { settings.weatherLocationMode == WeatherLocationMode.Fixed }?.trim().orEmpty(),
 ).joinToString("|")
 
 internal fun effectiveWeatherSettingsFingerprint(common: WidgetSettings, personalized: Boolean, config: UserWidgetConfig?): String {
     val mode = config?.weatherLocationModeOverride ?: common.weatherLocationMode
     val query = config?.fixedLocationQueryOverride ?: common.fixedLocationQuery
-    val inheritsCommonFixedPoint = mode == common.weatherLocationMode && query.trim() == common.fixedLocationQuery.trim()
-    return listOf(mode.name, query.trim(),
-        common.fixedLatitude.takeIf { inheritsCommonFixedPoint }?.toString().orEmpty(),
-        common.fixedLongitude.takeIf { inheritsCommonFixedPoint }?.toString().orEmpty()).joinToString("|")
+    return listOf(mode.name, query.takeIf { mode == WeatherLocationMode.Fixed }?.trim().orEmpty()).joinToString("|")
 }
 
 internal fun effectiveRainSettingsFingerprint(settings: WidgetSettings): String =

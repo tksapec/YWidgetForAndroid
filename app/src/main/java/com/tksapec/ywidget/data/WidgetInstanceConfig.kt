@@ -32,6 +32,10 @@ data class WidgetInstanceConfigRecord(
     val rainAlertEnabledOverride: Boolean? = null,
     val updateIntervalMinutesOverride: Long? = null,
     val weatherForecastEnabledOverride: Boolean? = null,
+    val newsManagementEnabledOverride: Boolean? = null,
+    val newsUnreadOnlyOverride: Boolean? = null,
+    val newsIncludeKeywordsOverride: String? = null,
+    val newsExcludeKeywordsOverride: String? = null,
 )
 
 @Serializable
@@ -105,6 +109,10 @@ internal fun isValidWidgetInstanceConfig(envelope: WidgetInstanceConfigEnvelope)
             && (record.weatherLocationModeOverride == null || WeatherLocationMode.entries.any { it.name == record.weatherLocationModeOverride })
             && (record.fixedLocationQueryOverride == null || isSafeWidgetConfigText(record.fixedLocationQueryOverride, 256))
             && (record.updateIntervalMinutesOverride == null || record.updateIntervalMinutesOverride in SUPPORTED_UPDATE_INTERVALS)
+            && (record.newsIncludeKeywordsOverride == null || isSafeWidgetConfigText(record.newsIncludeKeywordsOverride, 512))
+            && (record.newsExcludeKeywordsOverride == null || isSafeWidgetConfigText(record.newsExcludeKeywordsOverride, 512))
+            && (record.newsIncludeKeywordsOverride == null || record.newsIncludeKeywordsOverride.split(',').size <= 20)
+            && (record.newsExcludeKeywordsOverride == null || record.newsExcludeKeywordsOverride.split(',').size <= 20)
     }
 }
 
@@ -129,11 +137,18 @@ internal fun WidgetInstanceConfigRecord.toUserWidgetConfig(): UserWidgetConfig =
     rainAlertEnabledOverride = rainAlertEnabledOverride,
     updateIntervalMinutesOverride = updateIntervalMinutesOverride,
     weatherForecastEnabledOverride = weatherForecastEnabledOverride,
+    newsManagementEnabledOverride = newsManagementEnabledOverride,
+    newsUnreadOnlyOverride = newsUnreadOnlyOverride,
+    newsIncludeKeywordsOverride = newsIncludeKeywordsOverride,
+    newsExcludeKeywordsOverride = newsExcludeKeywordsOverride,
 )
 
 internal fun isValidUserWidgetConfig(config: UserWidgetConfig): Boolean =
     config.selectedCategories.isNotEmpty() && config.displayCount in 3..8 &&
-        config.launcherAppSlots.size == 3 && config.launcherAppSlots.all { it.slotIndex in 0..2 }
+        config.launcherAppSlots.size == 3 && config.launcherAppSlots.all { it.slotIndex in 0..2 } &&
+        listOfNotNull(config.newsIncludeKeywordsOverride, config.newsExcludeKeywordsOverride).all {
+            isSafeWidgetConfigText(it, 512) && it.split(',').size <= 20
+        }
 
 internal fun nextWidgetConfigRevision(current: Long): Long = if (current == Long.MAX_VALUE) 1L else current + 1L
 
@@ -147,6 +162,10 @@ data class UserWidgetConfig(
     val rainAlertEnabledOverride: Boolean? = null,
     val updateIntervalMinutesOverride: Long? = null,
     val weatherForecastEnabledOverride: Boolean? = null,
+    val newsManagementEnabledOverride: Boolean? = null,
+    val newsUnreadOnlyOverride: Boolean? = null,
+    val newsIncludeKeywordsOverride: String? = null,
+    val newsExcludeKeywordsOverride: String? = null,
 )
 
 private fun isSafeWidgetConfigText(value: String, maxChars: Int): Boolean =

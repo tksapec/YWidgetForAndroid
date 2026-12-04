@@ -16,6 +16,18 @@ data class WidgetSettings(
     val displayStyle: DisplayStyle = DisplayStyle.Standard,
     val updateIntervalMinutes: Long = 60,
     val news: List<NewsItem> = emptyList(),
+    val newsManagementEnabled: Boolean = false,
+    val newsManagementEnabledOverride: Boolean? = null,
+    val newsUnreadOnly: Boolean = false,
+    val newsUnreadOnlyOverride: Boolean? = null,
+    val newsIncludeKeywords: String = "",
+    val newsIncludeKeywordsOverride: String? = null,
+    val newsExcludeKeywords: String = "",
+    val newsExcludeKeywordsOverride: String? = null,
+    val newsManagementRecords: List<ManagedNewsArticle> = emptyList(),
+    val newsManagementStoreAvailable: Boolean = true,
+    val newsNewUrls: Set<String> = emptySet(),
+    val newsFilteredEmpty: Boolean = false,
     val newsUpdatedAtMillis: Long = 0L,
     val newsRefreshing: Boolean = false,
     val refreshQueued: Boolean = false,
@@ -38,6 +50,8 @@ data class WidgetSettings(
     val weatherForecastEnabledOverride: Boolean? = null,
     val weatherForecast: WeatherForecastSnapshot? = null,
     val weatherForecastError: String? = null,
+    val weatherForecastAttemptAtMillis: Long = 0L,
+    val weatherForecastRetryPending: Boolean = false,
     val weatherRefreshing: Boolean = false,
     val rainAlertEnabled: Boolean = false,
     val rainAlertGeneration: Long = 0L,
@@ -49,6 +63,7 @@ data class WidgetSettings(
     val rainPredictedStartAtMillis: Long? = null,
     val rainPredictedEndAtMillis: Long? = null,
     val rainAlertNearbyOnly: Boolean = false,
+    val rainNearbyForecast: Boolean? = null,
     val rainAlertUpdatedAtMillis: Long = 0L,
     val lastRainAlertError: String? = null,
     val lastNewsError: String? = null,
@@ -213,9 +228,15 @@ internal fun WidgetSettings.isWeatherRefreshDue(now: Long, scheduledTick: Boolea
     val intervalMillis = updateIntervalMinutes.coerceAtLeast(1L).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
     val scheduledIntervalDue = scheduledTick && lastRefreshStartedAtMillis > 0L &&
         now >= lastRefreshStartedAtMillis && now - lastRefreshStartedAtMillis >= intervalMillis
+    val forecastDue = weatherForecastEnabled && (
+        weatherForecastRetryPending || weatherForecast == null && weatherForecastAttemptAtMillis <= 0L ||
+            weatherForecast?.fetchedAtMillis?.let { it <= 0L || it > now || now - it >= intervalMillis } == true ||
+            weatherForecastError != null && (weatherForecastAttemptAtMillis <= 0L || weatherForecastAttemptAtMillis > now ||
+                now - weatherForecastAttemptAtMillis >= intervalMillis)
+        )
     return weatherEnabled &&
         weatherLocationMode != WeatherLocationMode.Disabled &&
-        (pendingWeatherRetry ||
+        (forecastDue || pendingWeatherRetry ||
             weatherUpdatedAtMillis <= 0L ||
                 weatherUpdatedAtMillis > now ||
                 scheduledIntervalDue ||
@@ -394,7 +415,10 @@ fun userFacingWeatherErrorMessage(error: Throwable): String {
         return CURRENT_LOCATION_UNAVAILABLE_MESSAGE
     }
     return when (rawMessage) {
-        LOCATION_PERMISSION_DENIED_MESSAGE -> "\u4F4D\u7F6E\u60C5\u5831\u304C\u8A31\u53EF\u3055\u308C\u3066\u3044\u307E\u305B\u3093"
+        LOCATION_PERMISSION_DENIED_MESSAGE,
+        "\u4F4D\u7F6E\u60C5\u5831\u304C\u8A31\u53EF\u3055\u308C\u3066\u3044\u307E\u305B\u3093",
+        GENERIC_WEATHER_ERROR_MESSAGE,
+        -> rawMessage
         "\u73FE\u5728\u5730\u53D6\u5F97\u5931\u6557",
         CURRENT_LOCATION_UNAVAILABLE_MESSAGE,
         -> CURRENT_LOCATION_UNAVAILABLE_MESSAGE
@@ -461,4 +485,19 @@ fun weatherIconForCode(code: Int): String = when (code) {
     71, 73, 75, 77, 85, 86 -> "\u96EA"
     95, 96, 99 -> "\u96F7"
     else -> "\u2601"
+}
+
+fun weatherDescriptionForCode(code: Int): String = when (code) {
+    0 -> "快晴"
+    1 -> "晴れ"
+    2 -> "晴れ時々くもり"
+    3 -> "くもり"
+    45, 48 -> "霧"
+    51, 53, 55, 56, 57 -> "霧雨"
+    61, 63, 65, 66, 67 -> "雨"
+    71, 73, 75, 77 -> "雪"
+    80, 81, 82 -> "にわか雨"
+    85, 86 -> "にわか雪"
+    95, 96, 99 -> "雷雨"
+    else -> "天気"
 }

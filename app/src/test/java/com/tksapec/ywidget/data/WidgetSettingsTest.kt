@@ -270,6 +270,14 @@ class WidgetSettingsTest {
     }
 
     @Test
+    fun persistedWeatherErrorMessagesRemainStableWhenRevalidated() {
+        val friendly = userFacingWeatherErrorMessage(SecurityException(LOCATION_PERMISSION_DENIED_MESSAGE))
+
+        assertEquals(friendly, safeStoredWeatherError(friendly))
+        assertEquals("\u5929\u6C17\u53D6\u5F97\u5931\u6557", safeStoredWeatherError("internal diagnostic"))
+    }
+
+    @Test
     fun newsFetchSummaryKeepsSuccessfulNewsWhenOneCategoryFails() {
         val news = NewsItem(title = "A", url = "https://example.com/a")
         val summary = summarizeNewsFetchResults(

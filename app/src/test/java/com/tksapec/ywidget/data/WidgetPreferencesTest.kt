@@ -2047,6 +2047,185 @@ class WidgetPreferencesTest {
         assertEquals("雨予報取得失敗", settings.lastRainAlertError)
     }
 
+    @Test
+    fun sharedNewsManagementBaselinesThenTracksReadSavedAndFilteredStories() = withPreferences { preferences ->
+        val now = System.currentTimeMillis()
+        val old = NewsItem("既存の記事", "https://news.test/old")
+        assertTrue(preferences.saveNewsCategoryResults(listOf(NewsCategoryFetchUpdate(NewsCategory.Top, listOf(old), now, false, false)), 0L))
+        assertTrue(preferences.updateNewsManagementOptions(0, null, 0L, true, false, "", ""))
+        val initial = preferences.currentSettingsForWidget(0)
+        assertTrue(initial.newsManagementEnabled)
+        assertTrue(initial.newsNewUrls.isEmpty())
+        assertTrue(initial.newsManagementRecords.single().isRead)
+
+        val fresh = NewsItem("New headline", "https://news.test/new")
+        val blocked = NewsItem("Blocked new headline", "https://news.test/blocked")
+        assertTrue(preferences.saveNewsCategoryResults(listOf(NewsCategoryFetchUpdate(
+            NewsCategory.Top, listOf(old, fresh, blocked), now + 1_000L, false, false,
+        )), 0L))
+        var projected = preferences.currentSettingsForWidget(0)
+        assertEquals(setOf(fresh.url, blocked.url), projected.newsNewUrls)
+        assertTrue(preferences.setManagedNewsState(fresh.url, readState = true, savedState = true))
+        projected = preferences.currentSettingsForWidget(0)
+        assertFalse(fresh.url in projected.newsNewUrls)
+        assertTrue(projected.newsManagementRecords.single { it.url == fresh.url }.isSaved)
+        assertTrue(preferences.updateNewsManagementOptions(0, null, 0L, true, false, "new", "blocked"))
+        projected = preferences.currentSettingsForWidget(0)
+        assertEquals(listOf(fresh.url), projected.news.map { it.url })
+        assertFalse(projected.newsFilteredEmpty)
+        assertEquals(3, projected.newsManagementRecords.size)
+    }
+
+    @Test
+    fun unrelatedCategoryRefreshDoesNotExtendExpiredArticleHistory() = withDataStore { preferences, store ->
+        val now = System.currentTimeMillis()
+        val old = NewsItem("古い記事", "https://news.example/old-category")
+        val fresh = NewsItem("更新カテゴリの記事", "https://news.example/current-category")
+        assertTrue(preferences.saveNewsCategoryResults(listOf(
+            NewsCategoryFetchUpdate(NewsCategory.Top, listOf(old), now, false, false),
+        ), 0L))
+        assertTrue(preferences.updateNewsManagementOptions(0, null, 0L, true, false, "", ""))
+        val staleRecord = ManagedNewsArticle(
+            old.url, old.title, now - NEWS_MANAGEMENT_TTL_MILLIS - 1L,
+            now - NEWS_MANAGEMENT_TTL_MILLIS - 1L, isRead = true,
+        )
+        val rawState = encodeNewsManagement(
+            NewsManagementEnvelope(initialized = true, records = listOf(staleRecord)),
+            kotlinx.serialization.json.Json { encodeDefaults = true },
+        )!!
+        store.edit { it[stringPreferencesKey("news_management_json")] = rawState }
+
+        assertTrue(preferences.saveNewsCategoryResults(listOf(
+            NewsCategoryFetchUpdate(NewsCategory.World, listOf(fresh), now + 10_000L, false, false),
+        ), 0L))
+        assertTrue(preferences.currentSettings().newsManagementRecords.none { it.url == old.url })
+        assertTrue(preferences.currentNewsCategoryCache().envelope.records.any { it.categoryName == NewsCategory.Top.name && it.items.any { item -> item.url == old.url } })
+    }
+
+    @Test
+    fun unreadableManagementStoreDoesNotBlockRssCacheAndCanStillBeTurnedOff() = withDataStore { preferences, store ->
+        assertTrue(preferences.updateNewsManagementOptions(0, null, 0L, true, false, "", ""))
+        store.edit { it[stringPreferencesKey("news_management_json")] = "x".repeat(MAX_MANAGED_NEWS_BYTES + 1) }
+        val article = NewsItem("保持する記事", "https://news.example/rss-survives")
+
+        assertTrue(preferences.saveNewsCategoryResults(listOf(
+            NewsCategoryFetchUpdate(NewsCategory.Top, listOf(article), System.currentTimeMillis(), false, false),
+        ), 0L))
+        assertTrue(preferences.currentNewsCategoryCache().envelope.records.any { record -> record.items.any { it.url == article.url } })
+        assertFalse(preferences.currentSettingsForWidget(0).newsManagementStoreAvailable)
+        assertTrue(preferences.updateNewsManagementOptions(0, null, 0L, false, false, "", ""))
+        assertFalse(preferences.currentSettingsForWidget(0).newsManagementEnabled)
+    }
+
+    @Test
+    fun individualNewsManagementOverrideIsIsolatedFromCommonScope() = withPreferences { preferences ->
+        val old = NewsItem("既存の記事", "https://news.test/old")
+        assertTrue(preferences.saveNewsCategoryResults(listOf(NewsCategoryFetchUpdate(NewsCategory.Top, listOf(old), 1_000L, false, false)), 0L))
+        val created = preferences.setWidgetPersonalizationEnabled(988, true) as WidgetConfigMutationResult.Saved
+        assertTrue(preferences.updateNewsManagementOptions(
+            988, created.record.incarnation, created.record.revision, true, false, "", "",
+        ))
+        assertTrue(preferences.currentSettingsForWidget(988).newsManagementEnabled)
+        assertFalse(preferences.currentSettingsForWidget(0).newsManagementEnabled)
+        assertFalse(preferences.currentSettingsForWidget(988).news.isEmpty())
+    }
+
+    @Test
+    fun forecastRechecksCurrentLocationPermissionImmediatelyBeforeRequest() = withPreferences { preferences ->
+        val created = preferences.setWidgetPersonalizationEnabled(987, true) as WidgetConfigMutationResult.Saved
+        val configured = preferences.updateInstanceUserWidgetConfig(
+            987, created.record.incarnation, created.record.revision,
+            created.record.toUserWidgetConfig().copy(weatherLocationModeOverride = WeatherLocationMode.Current,
+                weatherForecastEnabledOverride = true),
+        ) as WidgetConfigMutationResult.Saved
+        assertTrue(preferences.currentSettingsForWidget(987).weatherForecastEnabled)
+        val generation = preferences.currentSettings().refreshGeneration
+        var permissionChecks = 0
+        var currentCalls = 0
+        var forecastCalls = 0
+        var resolvedForecastEnabled: Boolean? = null
+        val now = System.currentTimeMillis()
+        com.tksapec.ywidget.work.executeWeatherRefresh(
+            preferences, setOf(987), -1, emptyList(), manualInvocation = false, dueOnly = false,
+            expectedGeneration = generation, runAttemptCount = 0, nowMillis = now,
+            hasLocationPermission = { ++permissionChecks <= 2 },
+            resolveTarget = { settings, _ ->
+                resolvedForecastEnabled = settings.weatherForecastEnabled
+                com.tksapec.ywidget.work.WeatherTarget(35.0, 139.0, "Current")
+            },
+            fetchWeather = { _, _ -> currentCalls++; com.tksapec.ywidget.network.CurrentWeather(1, 20.0, now) },
+            isTransientFailure = { false }, fetchCompletedAtMillis = { now },
+            fetchForecast = { _, _ -> forecastCalls++; WeatherForecastSnapshot(now, "Asia/Tokyo", emptyList(), emptyList()) },
+        )
+        assertEquals(1, currentCalls)
+        assertEquals(0, forecastCalls)
+        assertEquals(true, resolvedForecastEnabled)
+        assertEquals(3, permissionChecks)
+        val projected = preferences.currentSettingsForWidget(987)
+        assertNotNull("forecast cache=${preferences.currentSharedWeatherCache().envelope}", projected.weatherForecastError)
+        assertTrue(configured.record.revision > created.record.revision)
+    }
+
+    @Test
+    fun sharedCurrentWeatherUsesMinimumIntervalAcrossWidgetConsumersIndependentOfOrder() = withPreferences { preferences ->
+        preferences.updateFixedLocationSettings("A")
+        preferences.saveFixedLocation("A", 35.0, 139.0, "A")
+        val first = preferences.setWidgetPersonalizationEnabled(985, true) as WidgetConfigMutationResult.Saved
+        val second = preferences.setWidgetPersonalizationEnabled(986, true) as WidgetConfigMutationResult.Saved
+        val short = preferences.updateInstanceUserWidgetConfig(985, first.record.incarnation, first.record.revision,
+            first.record.toUserWidgetConfig().copy(updateIntervalMinutesOverride = 15L)) as WidgetConfigMutationResult.Saved
+        val common = preferences.currentSettings()
+        val requestKey = weatherRequestKey(35.0, 139.0)
+        val now = System.currentTimeMillis()
+        val generation = preferences.currentSettings().refreshGeneration
+        assertTrue(preferences.saveSharedWeatherCache(listOf(
+            SharedWeatherResultRecord(requestKey, 1, 10.0, now - 30 * 60_000L, now - 30 * 60_000L),
+        ), listOf(SharedWeatherBinding(null, null, preferences.effectiveCommonWeatherRevision(common), requestKey,
+            "A", preferences.effectiveWeatherSettingsFingerprint(common))), generation))
+        var calls = 0
+        com.tksapec.ywidget.work.executeWeatherRefresh(
+            preferences, setOf(985, 986), -1, emptyList(), manualInvocation = false, dueOnly = true,
+            expectedGeneration = generation, runAttemptCount = 0, nowMillis = now,
+            hasLocationPermission = { false },
+            resolveTarget = { _, _ -> com.tksapec.ywidget.work.WeatherTarget(35.0, 139.0, "A") },
+            fetchWeather = { _, _ -> calls++; com.tksapec.ywidget.network.CurrentWeather(1, 11.0, now) },
+            isTransientFailure = { false }, fetchCompletedAtMillis = { now },
+        )
+        assertEquals(1, calls)
+        assertEquals(60L, preferences.currentSettingsForWidget(986).updateIntervalMinutes)
+        assertEquals(15L, preferences.currentSettingsForWidget(985).updateIntervalMinutes)
+        assertTrue(short.record.revision > first.record.revision)
+        assertEquals(second.record.incarnation, preferences.currentSettingsForWidget(986).widgetInstanceIncarnation)
+    }
+
+    @Test
+    fun pruneRetainsForecastOnlyCacheRecordAndCacheWriteRejectsDroppedIncomingRows() = withPreferences { preferences ->
+        val created = preferences.setWidgetPersonalizationEnabled(989, true) as WidgetConfigMutationResult.Saved
+        val configured = preferences.updateInstanceUserWidgetConfig(
+            989, created.record.incarnation, created.record.revision,
+            created.record.toUserWidgetConfig().copy(weatherLocationModeOverride = WeatherLocationMode.Fixed,
+                fixedLocationQueryOverride = "A", weatherForecastEnabledOverride = true),
+        ) as WidgetConfigMutationResult.Saved
+        val settings = preferences.currentSettingsForWidget(989)
+        val currentKey = weatherRequestKey(35.0, 139.0)
+        val forecastKey = weatherForecastRequestKey(35.0, 139.0)
+        val now = System.currentTimeMillis()
+        val snapshot = WeatherForecastSnapshot(now, "Asia/Tokyo", listOf(ForecastHour(now + 60_000L, 12.0, 1, 20)),
+            listOf(ForecastDay(now, 5.0, 18.0, 1)))
+        assertTrue(preferences.saveSharedWeatherCache(listOf(
+            SharedWeatherResultRecord(currentKey, 1, 12.0, now, now),
+            SharedWeatherResultRecord(forecastKey, fetchedAtMillis = now, forecast = snapshot),
+        ), listOf(SharedWeatherBinding(989, configured.record.incarnation, configured.record.revision, currentKey,
+            "A", preferences.effectiveWeatherSettingsFingerprint(settings), forecastRequestKey = forecastKey)), settings.refreshGeneration))
+        preferences.pruneWidgetInstanceConfigs(intArrayOf(989))
+        assertTrue(preferences.currentSharedWeatherCache().envelope.results.any { it.requestKey == forecastKey })
+
+        val overflow = (0..MAX_SHARED_WEATHER_RESULTS).map { index ->
+            SharedWeatherResultRecord("%064x".format(index + 1), code = 1, temperatureCelsius = 10.0, validAtMillis = now, fetchedAtMillis = now)
+        }
+        assertFalse(preferences.saveSharedWeatherCache(overflow, emptyList(), settings.refreshGeneration))
+    }
+
     private fun withPreferences(block: suspend (WidgetPreferences) -> Unit) = withDataStore { preferences, _ ->
         block(preferences)
     }
