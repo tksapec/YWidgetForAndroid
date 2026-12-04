@@ -45,7 +45,7 @@
 
 ## 登録・停止条件
 
-登録直前に `renewal/develop` HEAD/treeが基準と同じか再照合した。基準treeには `.github/workflows/` がなく、今回もworkflow差分なし。GitHub workflow list endpointはconnectorで取得できなかったが、基準treeと変更treeにworkflowファイルがないためpush起因のActions起動要因なし。検証済み差分を期待SHA付きnon-force登録した。登録後の差分照合で大容量ファイル2件の初回転送内容不一致を検出したため、元の検証済みtreeから正確なblobを再作成し、登録commitを親とするnon-force修正commitで修復した。修正後にファイルblob SHA、HEAD、親、compareを再照合する。PR作成/Actions/merge/releaseはしない。Batch 13・ローカル移行は行わない。
+登録直前に `renewal/develop` HEAD/treeが基準と同じか再照合した。基準treeには `.github/workflows/` がなく、今回もworkflow差分なし。GitHub workflow list endpointはconnectorで取得できなかったが、基準treeと変更treeにworkflowファイルがないためpush起因のActions起動要因なし。検証済み差分を期待SHA付きnon-force登録した。登録後の差分照合で大容量ファイル2件の初回転送内容不一致を検出したため、元の検証済みtreeから正確なblobを再作成し、登録commitを親とするnon-force修正commitで修復した。修正後はWidgetPreferences.ktとWidgetPreferencesTest.ktのGit blob SHAがローカル検証済み内容と一致し、remote HEAD/親/treeおよび基準からの19ファイルcompareを確認した。push eventのworkflow runsは0件。PR作成/Actions/merge/releaseはしない。Batch 13・ローカル移行は行わない。
 
 ## モデル/環境制約
 
