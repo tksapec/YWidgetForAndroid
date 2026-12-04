@@ -15,6 +15,7 @@ data class WidgetNewsProfile(
     val personalized: Boolean,
     val categories: Set<NewsCategory>,
     val intervalMinutes: Long = 60L,
+    val economyModeEnabled: Boolean = false,
 )
 
 @Serializable
@@ -111,8 +112,8 @@ internal fun isValidWidgetInstanceConfig(envelope: WidgetInstanceConfigEnvelope)
             && (record.updateIntervalMinutesOverride == null || record.updateIntervalMinutesOverride in SUPPORTED_UPDATE_INTERVALS)
             && (record.newsIncludeKeywordsOverride == null || isSafeWidgetConfigText(record.newsIncludeKeywordsOverride, 512))
             && (record.newsExcludeKeywordsOverride == null || isSafeWidgetConfigText(record.newsExcludeKeywordsOverride, 512))
-            && (record.newsIncludeKeywordsOverride == null || record.newsIncludeKeywordsOverride.split(',').size <= 20)
-            && (record.newsExcludeKeywordsOverride == null || record.newsExcludeKeywordsOverride.split(',').size <= 20)
+            && (record.newsIncludeKeywordsOverride == null || isValidNewsKeywordList(record.newsIncludeKeywordsOverride))
+            && (record.newsExcludeKeywordsOverride == null || isValidNewsKeywordList(record.newsExcludeKeywordsOverride))
     }
 }
 
@@ -147,7 +148,7 @@ internal fun isValidUserWidgetConfig(config: UserWidgetConfig): Boolean =
     config.selectedCategories.isNotEmpty() && config.displayCount in 3..8 &&
         config.launcherAppSlots.size == 3 && config.launcherAppSlots.all { it.slotIndex in 0..2 } &&
         listOfNotNull(config.newsIncludeKeywordsOverride, config.newsExcludeKeywordsOverride).all {
-            isSafeWidgetConfigText(it, 512) && it.split(',').size <= 20
+            isValidNewsKeywordList(it)
         }
 
 internal fun nextWidgetConfigRevision(current: Long): Long = if (current == Long.MAX_VALUE) 1L else current + 1L

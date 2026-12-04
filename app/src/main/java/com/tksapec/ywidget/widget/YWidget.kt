@@ -53,6 +53,7 @@ import androidx.glance.unit.ColorProvider
 import com.tksapec.ywidget.data.HEAVY_RAIN_THRESHOLD_MM_PER_HOUR
 import com.tksapec.ywidget.data.LauncherAppShortcut
 import com.tksapec.ywidget.data.NewsItem
+import com.tksapec.ywidget.data.openNewsArticleAndRecordRead
 import com.tksapec.ywidget.data.RainAlertLevel
 import com.tksapec.ywidget.data.RefreshResult
 import com.tksapec.ywidget.data.WeatherLocationMode
@@ -754,16 +755,25 @@ class OpenUrlAction : ActionCallback {
     ) {
         val url = parameters[UrlParameterKey] ?: return
         if (!isAllowedExternalUrl(url)) return
-        try {
+        var managementEnabled = false
+        val id = try {
             val id = GlanceAppWidgetManager(context).getAppWidgetId(glanceId)
             val settings = WidgetPreferences(context).currentSettingsForWidget(id)
-            if (settings.newsManagementEnabled) WidgetPreferences(context).setManagedNewsState(url, readState = true)
+            managementEnabled = settings.newsManagementEnabled
+            id
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            // Keep opening the RSS link available when local history cannot be saved.
+            0
         }
-        context.openYahooUrlWithFallback(url)
+        val preferences = WidgetPreferences(context)
+        openNewsArticleAndRecordRead(
+            url = url,
+            historyEnabled = managementEnabled,
+            launch = { context.openYahooUrlWithFallback(it) },
+            saveRead = { preferences.setManagedNewsState(it, readState = true) },
+            redraw = { if (id > 0) safeUpdateAll(context) },
+        )
     }
 }
 
@@ -847,18 +857,19 @@ private fun Context.hasPlacedWidgets(): Boolean {
     return appWidgetManager.getAppWidgetIds(componentName).isNotEmpty()
 }
 
-private fun Context.openYahooUrlWithFallback(url: String) {
-    if (!isAllowedExternalUrl(url)) return
+private fun Context.openYahooUrlWithFallback(url: String): Boolean {
+    if (!isAllowedExternalUrl(url)) return false
     val uri = Uri.parse(url)
     val yahooIntent = Intent(Intent.ACTION_VIEW, uri).apply {
         setPackage(YAHOO_APP_PACKAGE)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
-    if (!tryStartActivity(yahooIntent)) {
+    if (tryStartActivity(yahooIntent)) return true
+    else {
         val fallbackIntent = Intent(Intent.ACTION_VIEW, uri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        tryStartActivity(fallbackIntent)
+        return tryStartActivity(fallbackIntent)
     }
 }
 

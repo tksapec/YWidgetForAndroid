@@ -37,6 +37,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.Card
+import androidx.compose.material3.AlertDialog
 import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -68,6 +69,16 @@ import com.tksapec.ywidget.data.NewsCategory
 import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
+import com.tksapec.ywidget.data.SettingsBackupDocument
+import com.tksapec.ywidget.data.SettingsBackupExpectedScope
+import com.tksapec.ywidget.data.SettingsBackupProfile
+import com.tksapec.ywidget.data.decodeSettingsBackup
+import com.tksapec.ywidget.data.effectiveUpdateIntervalMinutes
+import com.tksapec.ywidget.data.settingsBackupChangeSummary
+import com.tksapec.ywidget.data.isAllowedExternalUrl
+import com.tksapec.ywidget.data.isValidNewsKeywordList
+import com.tksapec.ywidget.data.managedNewsPage
+import com.tksapec.ywidget.data.openNewsArticleAndRecordRead
 import com.tksapec.ywidget.data.UserWidgetConfig
 import com.tksapec.ywidget.data.canToggleCategory
 import com.tksapec.ywidget.data.updateCategorySelection
@@ -87,6 +98,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
 
 private const val EXTRA_WIDGET_ID = "com.tksapec.ywidget.EXTRA_WIDGET_ID"
 private const val EXTRA_WIDGET_INCARNATION = "com.tksapec.ywidget.EXTRA_WIDGET_INCARNATION"
@@ -665,6 +678,7 @@ private fun SettingsScreen(
     val uiScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     val canEditNewsWidgetSettings = selectedWidgetId == 0 || settings.personalizationEnabled
+    var screenScopeToken by rememberSaveable { mutableIntStateOf(0) }
     var appRefreshKey by remember { mutableStateOf(0) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -689,32 +703,52 @@ private fun SettingsScreen(
         if (!fixedLocationEdited) fixedLocationInput = settings.fixedLocationQuery
     }
     androidx.compose.runtime.LaunchedEffect(selectedWidgetId) {
+        screenScopeToken++
         fixedLocationEdited = false
         fixedLocationInput = settings.fixedLocationQuery
     }
     var operationMessage by operationMessageState
     var includeKeywordInput by rememberSaveable(selectedWidgetId) { mutableStateOf(settings.newsIncludeKeywords) }
     var excludeKeywordInput by rememberSaveable(selectedWidgetId) { mutableStateOf(settings.newsExcludeKeywords) }
+    var includeKeywordDirty by rememberSaveable(selectedWidgetId) { mutableStateOf(false) }
+    var excludeKeywordDirty by rememberSaveable(selectedWidgetId) { mutableStateOf(false) }
+    val newsOperationMutex = remember(selectedWidgetId) { Mutex() }
+    var newsHistoryScope by rememberSaveable(selectedWidgetId) { mutableStateOf("all") }
+    var newsHistoryQuery by rememberSaveable(selectedWidgetId) { mutableStateOf("") }
+    var newsHistoryPage by rememberSaveable(selectedWidgetId) { mutableIntStateOf(1) }
     LaunchedEffect(selectedWidgetId, settings.newsIncludeKeywords, settings.newsExcludeKeywords) {
-        includeKeywordInput = settings.newsIncludeKeywords
-        excludeKeywordInput = settings.newsExcludeKeywords
+        if (includeKeywordDirty && includeKeywordInput == settings.newsIncludeKeywords) includeKeywordDirty = false
+        if (excludeKeywordDirty && excludeKeywordInput == settings.newsExcludeKeywords) excludeKeywordDirty = false
+        if (!includeKeywordDirty) includeKeywordInput = settings.newsIncludeKeywords
+        if (!excludeKeywordDirty) excludeKeywordInput = settings.newsExcludeKeywords
     }
     fun saveNewsManagement(enabled: Boolean, unreadOnly: Boolean, include: String, exclude: String, useCommon: Boolean = false) {
         val targetId = selectedWidgetId
+        val targetToken = screenScopeToken
+        val expectedIncarnation = settings.widgetInstanceIncarnation
+        val expectedRevision = settings.widgetConfigRevision
         uiScope.launch {
-            val newsPreferences = WidgetPreferences(context)
-            val current = if (targetId > 0) newsPreferences.currentSettingsForWidget(targetId) else settings
-            val ok = newsPreferences.updateNewsManagementOptions(
-                appWidgetId = targetId,
-                expectedIncarnation = current.widgetInstanceIncarnation,
-                expectedRevision = current.widgetConfigRevision,
-                enabled = enabled,
-                unreadOnly = unreadOnly,
-                includeKeywords = include,
-                excludeKeywords = exclude,
-                useCommon = useCommon,
-            )
-            operationMessage = if (ok) "ニュース管理設定を保存しました" else "ニュース管理設定を保存できませんでした。内容を確認してください"
+            val ok = try {
+                newsOperationMutex.withLock {
+                    WidgetPreferences(context).updateNewsManagementOptions(
+                        appWidgetId = targetId,
+                        expectedIncarnation = expectedIncarnation,
+                        expectedRevision = expectedRevision,
+                        enabled = enabled,
+                        unreadOnly = unreadOnly,
+                        includeKeywords = include,
+                        excludeKeywords = exclude,
+                        useCommon = useCommon,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                false
+            }
+            if (targetToken == screenScopeToken && targetId == selectedWidgetId) {
+                operationMessage = if (ok) "ニュース管理設定を保存しました" else "ニュース管理設定を保存できませんでした。内容を確認してください"
+            }
             if (ok) safeUpdateAll(context)
         }
     }
@@ -749,6 +783,62 @@ private fun SettingsScreen(
             context.hasLocationPermission()
         if (locationGranted && settings.weatherLocationMode == WeatherLocationMode.Current) {
             onWeatherLocationModeSelected(WeatherLocationMode.Current)
+        }
+    }
+    var backupPreview by remember { mutableStateOf<SettingsBackupDocument?>(null) }
+    var backupBaselineProfile by remember { mutableStateOf<SettingsBackupProfile?>(null) }
+    var backupWidgetBaselines by remember { mutableStateOf<Map<Int, Pair<SettingsBackupExpectedScope, SettingsBackupProfile>>>(emptyMap()) }
+    var backupProfileAssignments by remember { mutableStateOf<Map<Int, Int>>(emptyMap()) }
+    val exportBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) uiScope.launch {
+            try {
+                val payload = WidgetPreferences(context).encodeSettingsBackup(widgetIds)
+                    ?: error("設定をバックアップできませんでした")
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri, "wt")?.use {
+                        it.write(payload.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("選択した保存先へ書き込めませんでした")
+                }
+                operationMessage = "設定バックアップを書き出しました"
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                operationMessage = "バックアップを書き出せませんでした"
+            }
+        }
+    }
+    val importBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) uiScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        val output = ByteArrayOutputStream()
+                        val buffer = ByteArray(8 * 1024)
+                        var total = 0
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            require(total <= com.tksapec.ywidget.data.MAX_SETTINGS_BACKUP_BYTES) { "バックアップが上限を超えています" }
+                            output.write(buffer, 0, count)
+                        }
+                        output.toByteArray()
+                    } ?: error("選択したファイルを読み取れませんでした")
+                }
+                val decoded = decodeSettingsBackup(String(bytes, StandardCharsets.UTF_8))
+                    ?: error("形式または設定値を確認してください")
+                val prefs = WidgetPreferences(context)
+                backupBaselineProfile = prefs.currentSettingsBackupProfile()
+                val currentLiveIds = AppWidgetManager.getInstance(context)
+                    .getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java)).filter { it > 0 }
+                backupWidgetBaselines = currentLiveIds.associateWith { prefs.currentWidgetBackupSnapshot(it) }
+                backupProfileAssignments = emptyMap()
+                backupPreview = decoded
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                operationMessage = "バックアップを検証できませんでした。設定は変更していません"
+            }
         }
     }
 
@@ -816,6 +906,102 @@ private fun SettingsScreen(
             )
         }
 
+        SettingBlock(label = "設定バックアップ・復元") {
+            Text("JSONには共通設定と個別設定profileを保存します。地域検索語、ニュース語句、ランチャー選択には個人情報が含まれる場合があります。位置座標、記事履歴、キャッシュ、認証情報、Widget IDは含めません。ファイルの共有先はご自身で選択してください。")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { exportBackupLauncher.launch("ywidget-settings.json") }, modifier = Modifier.heightIn(min = 48.dp)) { Text("書き出す") }
+                OutlinedButton(onClick = { importBackupLauncher.launch(arrayOf("application/json", "text/json", "text/plain")) }, modifier = Modifier.heightIn(min = 48.dp)) { Text("復元ファイルを選ぶ") }
+            }
+        }
+        backupPreview?.let { backup ->
+            AlertDialog(
+                onDismissRequest = { backupPreview = null },
+                title = { Text("設定を復元しますか？") },
+                text = {
+                    Column(modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("共通設定を復元します。個別profile ${backup.personalProfiles.size}件は、割当てたWidgetだけに適用します。未割当profileは無視します。保存記事・履歴・座標は変更しません。地域検索語などの内容を確認してから続けてください。")
+                        Text("共通: ${backup.common.selectedCategories.joinToString()} · ${backup.common.displayStyle} · ${backup.common.displayCount}件 · ${backup.common.updateIntervalMinutes}分 · ${backup.common.weatherLocationMode} · 節約 ${if (backup.common.economyModeEnabled) "ON" else "OFF"}")
+                        val commonChanges = backupBaselineProfile?.let { settingsBackupChangeSummary(it, backup.common) }.orEmpty()
+                        Text(if (commonChanges.isEmpty()) "共通設定の差分: 変更なし" else "共通設定の差分:\n${commonChanges.joinToString("\n")}")
+                        backup.personalProfiles.indices.forEach { profileIndex ->
+                            var expanded by remember(profileIndex) { mutableStateOf(false) }
+                            val currentTarget = backupProfileAssignments[profileIndex]
+                            Box {
+                                OutlinedButton(onClick = { expanded = true }) {
+                                    Text("profile ${profileIndex + 1}: ${currentTarget?.let { "Widget #$it" } ?: "割当てない"}")
+                                }
+                                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                                    DropdownMenuItem(text = { Text("割当てない") }, onClick = {
+                                        backupProfileAssignments = backupProfileAssignments - profileIndex
+                                        expanded = false
+                                    })
+                                    backupWidgetBaselines.keys.sorted().forEach { id ->
+                                        DropdownMenuItem(text = { Text("Widget #$id") }, onClick = {
+                                            backupProfileAssignments = backupProfileAssignments.filterValues { it != id } + (profileIndex to id)
+                                            expanded = false
+                                        })
+                                    }
+                                }
+                            }
+                            val profile = backup.personalProfiles[profileIndex]
+                            Text("内容: ${profile.selectedCategories.joinToString()} · ${profile.displayStyle} · ${profile.displayCount}件 · ${profile.updateIntervalMinutes}分 · ${profile.weatherLocationMode} ${profile.fixedLocationQuery}", style = MaterialTheme.typography.bodySmall)
+                            currentTarget?.let { id ->
+                                val changes = backupWidgetBaselines[id]?.second?.let { settingsBackupChangeSummary(it, profile) }.orEmpty()
+                                Text(if (changes.isEmpty()) "割当Widget差分: 変更なし" else "割当Widget差分:\n${changes.joinToString("\n")}", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val assignments = backupProfileAssignments.entries.associate { (profile, id) -> id to profile }
+                        val liveIds = AppWidgetManager.getInstance(context)
+                            .getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java)).toSet()
+                        val expectedCommon = backupBaselineProfile
+                        backupPreview = null
+                        uiScope.launch {
+                            val prefs = WidgetPreferences(context)
+                            val expected = assignments.keys.mapNotNull { id ->
+                                backupWidgetBaselines[id]?.first?.let { id to it }
+                            }.toMap()
+                            val ok = try {
+                                expectedCommon != null && prefs.applySettingsBackup(backup, assignments, expected, liveIds, expectedCommon)
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (ok) {
+                                val schedulesRestored = try {
+                                    RefreshWorker.schedulePeriodicFromSettings(context)
+                                    RainAlertWorker.scheduleFromSettings(context)
+                                    true
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    false
+                                }
+                                val widgetsRendered = try {
+                                    safeUpdateAll(context)
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    false
+                                }
+                                operationMessage = when {
+                                    !schedulesRestored && !widgetsRendered -> "設定は復元しましたが、更新予約とウィジェット描画に失敗しました"
+                                    !schedulesRestored -> "設定は復元し、ウィジェットを描画しましたが、更新予約に失敗しました"
+                                    !widgetsRendered -> "設定と更新予約を復元しましたが、ウィジェット描画に失敗しました"
+                                    else -> "設定・更新予約を復元し、ウィジェットを再描画しました"
+                                }
+                            } else operationMessage = "対象設定が更新中、またはファイルを適用できませんでした。変更は適用していません"
+                        }
+                    }) { Text("この内容で復元") }
+                },
+                dismissButton = { OutlinedButton(onClick = { backupPreview = null }) { Text("キャンセル") } },
+            )
+        }
+
         Text("ニュース表示", style = MaterialTheme.typography.titleMedium)
 
         if (canEditNewsWidgetSettings) {
@@ -880,30 +1066,82 @@ private fun SettingsScreen(
                     Checkbox(checked = settings.newsUnreadOnly, onCheckedChange = null)
                     Text("未読記事のみ表示")
                 }
-                OutlinedTextField(includeKeywordInput, { includeKeywordInput = it }, label = { Text("含める語句 (カンマ区切り)") }, modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 2)
-                OutlinedTextField(excludeKeywordInput, { excludeKeywordInput = it }, label = { Text("除外する語句 (カンマ区切り)") }, modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 2)
+                OutlinedTextField(includeKeywordInput, { includeKeywordInput = it; includeKeywordDirty = true }, label = { Text("含める語句 (カンマ区切り、最大20件)") }, modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 2)
+                OutlinedTextField(excludeKeywordInput, { excludeKeywordInput = it; excludeKeywordDirty = true }, label = { Text("除外する語句 (カンマ区切り、最大20件)") }, modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 2)
+                if (!isValidNewsKeywordList(includeKeywordInput) || !isValidNewsKeywordList(excludeKeywordInput)) {
+                    Text("語句はカンマ区切りで最大20件、各欄512文字までです。改行・制御文字は使えません。", color = MaterialTheme.colorScheme.error)
+                }
                 Text("キーワードはNFKC正規化後の大文字小文字を区別しない部分一致です。正規表現は使いません。記事本文・画像は取得しません。")
                 OutlinedButton(onClick = {
                     saveNewsManagement(settings.newsManagementEnabled, settings.newsUnreadOnly, includeKeywordInput, excludeKeywordInput)
-                }, modifier = Modifier.heightIn(min = 48.dp)) { Text("キーワードを適用") }
+                }, enabled = isValidNewsKeywordList(includeKeywordInput) && isValidNewsKeywordList(excludeKeywordInput), modifier = Modifier.heightIn(min = 48.dp)) { Text("キーワードを適用") }
                 if (!settings.newsManagementStoreAvailable) Text("履歴を読み書きできません。保存領域を確認してください。", color = MaterialTheme.colorScheme.error)
-                settings.newsManagementRecords.take(20).forEach { article ->
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("all" to "全記事", "unread" to "未読", "saved" to "保存済み").forEach { (key, label) ->
+                        OutlinedButton(onClick = { newsHistoryScope = key; newsHistoryPage = 1 }) { Text(if (newsHistoryScope == key) "✓ $label" else label) }
+                    }
+                }
+                OutlinedTextField(value = newsHistoryQuery, onValueChange = { newsHistoryQuery = it; newsHistoryPage = 1 }, label = { Text("履歴を検索") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                val historyPage = managedNewsPage(settings.newsManagementRecords, newsHistoryScope, newsHistoryQuery, newsHistoryPage)
+                Text("${(historyPage.page - 1) * historyPage.pageSize + historyPage.items.size} / ${historyPage.total}件")
+                historyPage.items.forEach { article ->
                     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                         Text(article.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2)
                         Text("${if (article.isNew && !article.isRead) "新着・" else ""}${if (article.isRead) "既読" else "未読"} · ${if (article.isSaved) "保存済み" else "未保存"}", style = MaterialTheme.typography.bodySmall)
                         Row {
                             OutlinedButton(onClick = {
-                                uiScope.launch { WidgetPreferences(context).setManagedNewsState(article.url, readState = !article.isRead); safeUpdateAll(context) }
+                                uiScope.launch {
+                                    val ok = try {
+                                        WidgetPreferences(context).setManagedNewsState(article.url, readState = !article.isRead)
+                                    } catch (error: CancellationException) {
+                                        throw error
+                                    } catch (_: Exception) {
+                                        false
+                                    }
+                                    operationMessage = if (ok) "既読状態を更新しました" else "既読状態を更新できませんでした"
+                                    if (ok) safeUpdateAll(context)
+                                }
                             }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text(if (article.isRead) "未読にする" else "既読にする") }
                             OutlinedButton(onClick = {
                                 uiScope.launch {
-                                    val ok = WidgetPreferences(context).setManagedNewsState(article.url, savedState = !article.isSaved)
+                                    val ok = try {
+                                        WidgetPreferences(context).setManagedNewsState(article.url, savedState = !article.isSaved)
+                                    } catch (error: CancellationException) {
+                                        throw error
+                                    } catch (_: Exception) {
+                                        false
+                                    }
                                     operationMessage = if (ok) "保存状態を更新しました" else "保存状態を更新できませんでした。容量またはデータを確認してください"
                                     if (ok) safeUpdateAll(context)
                                 }
                             }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text(if (article.isSaved) "保存解除" else "保存") }
+                            OutlinedButton(onClick = {
+                                uiScope.launch {
+                                    val prefs = WidgetPreferences(context)
+                                    val outcome = openNewsArticleAndRecordRead(
+                                        article.url, settings.newsManagementEnabled,
+                                        launch = { value ->
+                                            if (!isAllowedExternalUrl(value)) false else try {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(value)))
+                                                true
+                                            } catch (_: Exception) { false }
+                                        },
+                                        saveRead = { value -> prefs.setManagedNewsState(value, readState = true) },
+                                        redraw = { safeUpdateAll(context) },
+                                    )
+                                    operationMessage = when (outcome) {
+                                        com.tksapec.ywidget.data.NewsArticleOpenResult.OpenedHistorySaved -> "記事を開き、既読にしました"
+                                        com.tksapec.ywidget.data.NewsArticleOpenResult.OpenedHistorySaveFailed -> "記事を開きましたが既読を保存できませんでした"
+                                        com.tksapec.ywidget.data.NewsArticleOpenResult.LaunchFailed -> "記事を開けませんでした"
+                                        else -> "記事を開けませんでした"
+                                    }
+                                }
+                            }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("記事を開く") }
                         }
                     }
+                }
+                if (historyPage.page * historyPage.pageSize < historyPage.total) {
+                    OutlinedButton(onClick = { newsHistoryPage++ }, modifier = Modifier.heightIn(min = 48.dp)) { Text("さらに表示") }
                 }
             }
         }
@@ -936,6 +1174,32 @@ private fun SettingsScreen(
                 OutlinedButton(onClick = { onIntervalSelected(null) { operationMessage = it } }) { Text("更新間隔を共通に戻す") }
             }
         }
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                value = settings.economyModeEnabled,
+                role = Role.Switch,
+                onValueChange = { enabled ->
+                    uiScope.launch {
+                        val ok = runCatching { WidgetPreferences(context).updateEconomyMode(enabled); true }.getOrDefault(false)
+                        if (ok) {
+                            val scheduleOk = runCatching { RefreshWorker.schedulePeriodicFromSettings(context); true }.getOrDefault(false)
+                            operationMessage = if (scheduleOk) {
+                                if (enabled) "節約モードを有効にしました。希望間隔は維持し、定期更新を最長2倍へ延長します"
+                                else "節約モードを解除し、希望間隔 ${settings.updateIntervalMinutes}分へ戻しました"
+                            } else "節約設定は保存しましたが、更新の再予約に失敗しました"
+                        } else operationMessage = "節約設定を保存できませんでした"
+                    }
+                },
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(checked = settings.economyModeEnabled, onCheckedChange = null)
+            Text("節約モード (共通)")
+        }
+        Text(
+            "希望 ${settings.updateIntervalMinutes}分 · 実効 ${effectiveUpdateIntervalMinutes(settings.updateIntervalMinutes, settings.economyModeEnabled)}分。手動更新は抑止せず、雨予報の約15分周期は変更しません。WorkManagerの実行時刻と電池削減率は保証されません。",
+            style = MaterialTheme.typography.bodySmall,
+        )
 
         if (canEditNewsWidgetSettings) {
             SettingBlock(label = "ランチャーボタン") {
@@ -1055,6 +1319,22 @@ private fun SettingsScreen(
             if (settings.rainAlertEnabled) {
                 OutlinedButton(onClick = { rainDetailsVisible = true }) { Text("降雨予測・雨量グラフ") }
             }
+        }
+
+        SettingBlock(label = "気象警報・注意報 (公式情報)") {
+            Text("このアプリは警報を自動取得・判定・通知しません。地域別の発表状況と訂正・解除を、気象庁の公式ページで確認してください。")
+            OutlinedButton(onClick = {
+                val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://www.jma.go.jp/bosai/warning/"))
+                try {
+                    context.startActivity(intent)
+                    operationMessage = "気象庁の公式警報ページを開きました"
+                } catch (_: Exception) {
+                    operationMessage = "公式ページを開けませんでした"
+                }
+            }, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("気象庁の警報・注意報を開く")
+            }
+            Text("表示する警報データの自動取得は、区域・訂正・取消・配信遅延を安全に扱う仕様と保守体制を確認できるまで実装しません。", style = MaterialTheme.typography.bodySmall)
         }
 
         SettingRow(label = "位置情報権限") {

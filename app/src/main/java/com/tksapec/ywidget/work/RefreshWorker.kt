@@ -270,7 +270,7 @@ class RefreshWorker(
                                 unresolvedFailure = category in unresolvedNewsFailureCategories,
                             )
                         }
-                        val saved = preferences.saveNewsCategoryResults(updateByCategory, expectedGeneration)
+                        val saved = preferences.saveNewsCategoryResults(updateByCategory, expectedGeneration, liveIds)
                         if (saved) {
                             val terminalCategories = terminalManualNewsCategories(
                                 requestPlan.newsCategories, retryNewsCategories, runAttemptCount,
@@ -909,7 +909,9 @@ class RefreshWorker(
             val settings = preferences.currentSettings()
             val profiles = context.widgetNewsProfiles()
             if (profiles.isEmpty()) return
-            val interval = profiles.minOf { it.intervalMinutes }
+            val interval = profiles.minOf {
+                com.tksapec.ywidget.data.effectiveUpdateIntervalMinutes(it.intervalMinutes, it.economyModeEnabled)
+            }
             schedulePeriodic(context, interval.coerceAtLeast(10L))
         }
 
@@ -1196,9 +1198,12 @@ internal suspend fun executeWeatherRefresh(
             requestKey = item.requestKey,
             latitude = item.target.latitude,
             longitude = item.target.longitude,
-            intervalMinutes = item.requirement.settings.updateIntervalMinutes,
+            intervalMinutes = com.tksapec.ywidget.data.effectiveUpdateIntervalMinutes(
+                item.requirement.settings.updateIntervalMinutes,
+                item.requirement.settings.economyModeEnabled,
+            ),
             lastFetchedAtMillis = item.lastFetchedAtMillis,
-            force = item.requirement.force,
+            force = item.requirement.force && shouldForceWeatherDemand(runAttemptCount, oldResults[item.requestKey]),
         )
     }
     val ownerByToken = resolved.associateBy { it.requirement.token }
@@ -1322,8 +1327,11 @@ internal suspend fun executeWeatherRefresh(
         val fetchedAt = old?.forecast?.fetchedAtMillis ?: 0L
         val attemptAt = old?.forecastAttemptAtMillis ?: 0L
         val due = owners.any { owner ->
-            val interval = owner.requirement.forecastIntervalMinutes.coerceAtLeast(1L) * 60_000L
-            owner.requirement.force || old?.forecastRetryPending == true ||
+            val interval = com.tksapec.ywidget.data.effectiveUpdateIntervalMinutes(
+                owner.requirement.forecastIntervalMinutes,
+                owner.requirement.settings.economyModeEnabled,
+            ).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
+            (owner.requirement.force && shouldForceForecastDemand(runAttemptCount, old)) || old?.forecastRetryPending == true ||
                 if (old?.forecast == null) attemptAt <= 0L || attemptAt > now || now - attemptAt >= interval
                 else fetchedAt <= 0L || fetchedAt > now || now - fetchedAt >= interval
         }
@@ -1344,6 +1352,7 @@ internal suspend fun executeWeatherRefresh(
             if (point.requirement.settings.weatherForecastEnabled.not()) throw CancellationException("Forecast opt-in changed")
             val forecast = fetchForecast(point.target.latitude, point.target.longitude)
             require(com.tksapec.ywidget.data.isValidWeatherForecast(forecast))
+            completedOwnerTokens += owners.map { it.requirement.token }
             updatedResults[key] = SharedWeatherResultRecord(
                 requestKey = key,
                 fetchedAtMillis = forecast.fetchedAtMillis,
@@ -1438,6 +1447,16 @@ internal fun completedWeatherOwnersForManualProgress(
     retryOwnerTokens: Set<String>,
     cacheSaved: Boolean,
 ): Set<String> = if (cacheSaved) terminalOwnerTokens - retryOwnerTokens else emptySet()
+
+internal fun shouldForceWeatherDemand(
+    runAttemptCount: Int,
+    previous: com.tksapec.ywidget.data.SharedWeatherResultRecord?,
+): Boolean = runAttemptCount <= 0 || previous == null || previous.retryPending
+
+internal fun shouldForceForecastDemand(
+    runAttemptCount: Int,
+    previous: com.tksapec.ywidget.data.SharedWeatherResultRecord?,
+): Boolean = runAttemptCount <= 0 || previous == null || previous.forecastRetryPending
 
 private fun normalizeGeocodeQuery(value: String): String =
     Normalizer.normalize(value.trim(), Normalizer.Form.NFKC).split(Regex("\\s+")).filter(String::isNotBlank)

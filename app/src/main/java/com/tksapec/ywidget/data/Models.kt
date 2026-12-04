@@ -15,6 +15,7 @@ data class WidgetSettings(
     val displayCount: Int = 4,
     val displayStyle: DisplayStyle = DisplayStyle.Standard,
     val updateIntervalMinutes: Long = 60,
+    val economyModeEnabled: Boolean = false,
     val news: List<NewsItem> = emptyList(),
     val newsManagementEnabled: Boolean = false,
     val newsManagementEnabledOverride: Boolean? = null,
@@ -207,13 +208,20 @@ fun summarizeNewsFetchResults(results: List<Result<List<NewsItem>>>): NewsFetchS
 
 fun WidgetSettings.isRefreshDue(now: Long): Boolean = isRefreshDue(now, scheduledTick = false)
 
+internal fun effectiveUpdateIntervalMinutes(intervalMinutes: Long, economyModeEnabled: Boolean): Long {
+    val desired = normalizeUpdateIntervalMinutes(intervalMinutes)
+    if (!economyModeEnabled) return desired
+    return (desired * 2L).coerceAtMost(24L * 60L)
+}
+
 internal fun WidgetSettings.isRefreshDue(now: Long, scheduledTick: Boolean): Boolean {
     return isNewsRefreshDue(now, scheduledTick) || isWeatherRefreshDue(now, scheduledTick)
 }
 
 internal fun WidgetSettings.isNewsRefreshDue(now: Long, scheduledTick: Boolean = false): Boolean {
     if (scheduledTick && (refreshQueued || newsRefreshing || weatherRefreshing)) return false
-    val intervalMillis = updateIntervalMinutes.coerceAtLeast(1L).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
+    val intervalMillis = effectiveUpdateIntervalMinutes(updateIntervalMinutes, economyModeEnabled)
+        .coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
     val scheduledIntervalDue = scheduledTick && lastRefreshStartedAtMillis > 0L &&
         now >= lastRefreshStartedAtMillis && now - lastRefreshStartedAtMillis >= intervalMillis
     return pendingNewsRetryCategories.any { it in selectedCategories } ||
@@ -225,7 +233,8 @@ internal fun WidgetSettings.isNewsRefreshDue(now: Long, scheduledTick: Boolean =
 
 internal fun WidgetSettings.isWeatherRefreshDue(now: Long, scheduledTick: Boolean = false): Boolean {
     if (scheduledTick && (refreshQueued || newsRefreshing || weatherRefreshing)) return false
-    val intervalMillis = updateIntervalMinutes.coerceAtLeast(1L).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
+    val intervalMillis = effectiveUpdateIntervalMinutes(updateIntervalMinutes, economyModeEnabled)
+        .coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
     val scheduledIntervalDue = scheduledTick && lastRefreshStartedAtMillis > 0L &&
         now >= lastRefreshStartedAtMillis && now - lastRefreshStartedAtMillis >= intervalMillis
     val forecastDue = weatherForecastEnabled && (

@@ -31,6 +31,30 @@ internal const val MAX_MANAGED_NEWS_BYTES = 256 * 1024
 internal const val NEWS_MANAGEMENT_TTL_MILLIS = 30L * 24 * 60 * 60 * 1000
 
 internal data class NewsManagementRead(val envelope: NewsManagementEnvelope, val writable: Boolean)
+internal data class ManagedNewsPage(val items: List<ManagedNewsArticle>, val total: Int, val page: Int, val pageSize: Int)
+
+internal fun managedNewsPage(
+    records: List<ManagedNewsArticle>,
+    scope: String,
+    query: String,
+    page: Int,
+    pageSize: Int = 20,
+): ManagedNewsPage {
+    val normalizedQuery = query.trim()
+    val filtered = records.filter { article ->
+        when (scope) {
+            "unread" -> !article.isRead
+            "saved" -> article.isSaved
+            else -> true
+        }
+    }.filter { article ->
+        normalizedQuery.isBlank() || article.title.contains(normalizedQuery, true) || article.url.contains(normalizedQuery, true)
+    }
+    val safePageSize = pageSize.coerceIn(1, MAX_MANAGED_NEWS_RECORDS)
+    val safePage = page.coerceAtLeast(1)
+    val start = ((safePage - 1).toLong() * safePageSize).coerceAtMost(filtered.size.toLong()).toInt()
+    return ManagedNewsPage(filtered.drop(start).take(safePageSize), filtered.size, safePage, safePageSize)
+}
 
 internal fun decodeNewsManagement(raw: String?, json: Json): NewsManagementRead {
     if (raw.isNullOrBlank()) return NewsManagementRead(NewsManagementEnvelope(), true)
@@ -62,8 +86,15 @@ internal fun encodeNewsManagement(value: NewsManagementEnvelope, json: Json): St
 }
 
 internal fun parseNewsKeywords(value: String): List<String> =
-    value.split(',', '\n', '\r').map { it.trim() }.filter { it.isNotEmpty() }
-        .map { normalizeNewsText(it) }.distinct().take(20)
+    value.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        .map { normalizeNewsText(it) }.distinct()
+
+internal fun isValidNewsKeywordList(value: String): Boolean {
+    if (value.length > 512 || value.toByteArray(Charsets.UTF_8).size > 2048 ||
+        value.any(Char::isISOControl)) return false
+    val terms = parseNewsKeywords(value)
+    return terms.size <= 20 && terms.all { it.length <= 128 && it.toByteArray(Charsets.UTF_8).size <= 512 }
+}
 
 internal fun normalizeNewsText(value: String): String =
     Normalizer.normalize(value, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
@@ -98,16 +129,19 @@ internal fun ingestManagedNews(
     nowMillis: Long,
 ): NewsManagementEnvelope {
     if (!previous.initialized) return baselineManagedNews(items, nowMillis)
+    // Wall clocks can move backwards. Keep the persisted timeline monotonic so
+    // valid records do not become undecodable or expire solely due to clock skew.
+    val effectiveNow = maxOf(nowMillis, previous.records.maxOfOrNull { it.lastSeenAtMillis } ?: nowMillis)
     val old = previous.records.associateBy { it.url }
     val combined = old.toMutableMap()
     items.distinctBy { it.url }.forEach { item ->
         val record = old[item.url]
         combined[item.url] = if (record == null) ManagedNewsArticle(
-            url = item.url, title = item.title.take(512), firstSeenAtMillis = nowMillis,
-            lastSeenAtMillis = nowMillis, isNew = true, isRead = false,
-        ) else record.copy(title = item.title.take(512), lastSeenAtMillis = nowMillis)
+            url = item.url, title = item.title.take(512), firstSeenAtMillis = effectiveNow,
+            lastSeenAtMillis = effectiveNow, isNew = true, isRead = false,
+        ) else record.copy(title = item.title.take(512), lastSeenAtMillis = maxOf(record.lastSeenAtMillis, effectiveNow))
     }
-    return previous.copy(records = boundManagedNews(combined.values.toList(), nowMillis))
+    return previous.copy(records = boundManagedNews(combined.values.toList(), effectiveNow))
 }
 
 internal fun mutateManagedNews(
@@ -132,7 +166,8 @@ internal fun boundManagedNews(
     nowMillis: Long = Long.MAX_VALUE,
 ): List<ManagedNewsArticle> {
     val live = records.distinctBy { it.url }.filter {
-        nowMillis == Long.MAX_VALUE || it.isSaved || (nowMillis >= it.lastSeenAtMillis && nowMillis - it.lastSeenAtMillis <= NEWS_MANAGEMENT_TTL_MILLIS)
+        nowMillis == Long.MAX_VALUE || it.isSaved || nowMillis < it.lastSeenAtMillis ||
+            nowMillis - it.lastSeenAtMillis <= NEWS_MANAGEMENT_TTL_MILLIS
     }
     val saved = live.filter { it.isSaved }.sortedByDescending { it.lastSeenAtMillis }
     val regular = live.filterNot { it.isSaved }.sortedByDescending { it.lastSeenAtMillis }

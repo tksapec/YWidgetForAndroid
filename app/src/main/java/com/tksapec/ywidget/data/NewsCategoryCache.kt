@@ -191,7 +191,7 @@ internal fun planSharedNewsCategories(
         (category in legacyRetryCategories || record?.retryPending == true || record?.refreshing == true ||
             record == null || record.successAtMillis <= 0L || record.successAtMillis > nowMillis ||
             profiles.asSequence().filter { category in it.categories }.any { profile ->
-                val freshnessMillis = profile.intervalMinutes.coerceAtLeast(1L)
+                val freshnessMillis = effectiveUpdateIntervalMinutes(profile.intervalMinutes, profile.economyModeEnabled)
                     .coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
                 nowMillis - record.successAtMillis >= freshnessMillis
             })
