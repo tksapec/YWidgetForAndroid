@@ -35,6 +35,7 @@ import com.tksapec.ywidget.data.RainObservationType
 import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
+import com.tksapec.ywidget.data.settingsUseCommonRainCache
 import com.tksapec.ywidget.data.ManualRefreshRequest
 import com.tksapec.ywidget.data.buildRainProbePoints
 import com.tksapec.ywidget.data.evaluateRainAlert
@@ -55,6 +56,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -82,10 +84,7 @@ internal fun shouldBlockRainFetchForLocationPermission(
 ): Boolean = !permissionGranted && requestKey in currentLocationKeys && requestKey !in fixedLocationKeys
 
 internal fun isCommonEffectiveRainOwner(settings: WidgetSettings, common: WidgetSettings): Boolean =
-    settings.weatherLocationMode == common.weatherLocationMode &&
-        settings.fixedLocationQuery.trim() == common.fixedLocationQuery.trim() &&
-        settings.fixedLatitude == common.fixedLatitude && settings.fixedLongitude == common.fixedLongitude &&
-        settings.rainAlertEnabled == common.rainAlertEnabled
+    settingsUseCommonRainCache(common, settings)
 
 internal fun isCommonRainConsumer(settings: WidgetSettings, common: WidgetSettings): Boolean =
     !settings.personalizationEnabled || isCommonEffectiveRainOwner(settings, common)
@@ -157,10 +156,10 @@ internal suspend fun executeRainRefresh(
     val outcomes = try {
         coordinator.fetchDue(plan.due, nowMillis, minimumIntervalMillis = 1L, fetch = fetch)
     } catch (error: CancellationException) {
-        preferences.clearSharedRainRefreshing(generation)
+        withContext(NonCancellable) { preferences.clearSharedRainRefreshing(generation) }
         throw error
     } catch (error: Exception) {
-        preferences.clearSharedRainRefreshing(generation)
+        withContext(NonCancellable) { preferences.clearSharedRainRefreshing(generation) }
         throw error
     }
     var transient = false
@@ -183,7 +182,11 @@ internal suspend fun executeRainRefresh(
                 com.tksapec.ywidget.data.RainAlertLevel.None, updatedAtMillis = nowMillis)
             com.tksapec.ywidget.data.SharedRainRecord(outcome.requestKey, alert.level.name,
                 alert.minutesUntilRain, alert.rainAtMillis, alert.rainfallMmPerHour,
-                alert.nearbyOnly, alert.updatedAtMillis, lastAttemptAtMillis = nowMillis)
+                alert.nearbyOnly, alert.updatedAtMillis, lastAttemptAtMillis = nowMillis,
+                timeline = alert.timeline,
+                predictedStartAtMillis = alert.predictedStartAtMillis,
+                predictedEndAtMillis = alert.predictedEndAtMillis,
+            )
         }
     }
     val finalBindings = allBindings.map { binding ->

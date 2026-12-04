@@ -44,6 +44,8 @@ import com.tksapec.ywidget.data.SharedWeatherResultRecord
 import com.tksapec.ywidget.data.WeatherFetchDemand
 import com.tksapec.ywidget.data.SharedWeatherAcquisitionCoordinator
 import com.tksapec.ywidget.data.projectSharedWeather
+import com.tksapec.ywidget.data.weatherForecastRequestKey
+import com.tksapec.ywidget.data.settingsUseCommonWeatherCache
 import com.tksapec.ywidget.data.weatherRequestKey
 import com.tksapec.ywidget.data.planSharedNewsCategories
 import com.tksapec.ywidget.widget.YWidgetReceiver
@@ -270,7 +272,9 @@ class RefreshWorker(
                         }
                         val saved = preferences.saveNewsCategoryResults(updateByCategory, expectedGeneration)
                         if (saved) {
-                            val terminalCategories = requestPlan.newsCategories - retryNewsCategories
+                            val terminalCategories = terminalManualNewsCategories(
+                                requestPlan.newsCategories, retryNewsCategories, runAttemptCount,
+                            )
                             check(preferences.completeManualRefreshProgress(
                                 requestIds = manualRequestIds,
                                 expectedGeneration = expectedGeneration,
@@ -509,6 +513,11 @@ class RefreshWorker(
         fetchWeather = { latitude, longitude ->
             kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
                 WeatherClient().fetch(latitude, longitude)
+            }
+        },
+        fetchForecast = { latitude, longitude ->
+            kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
+                com.tksapec.ywidget.network.WeatherForecastClient().fetch(latitude, longitude)
             }
         },
         isTransientFailure = ::isTransientFailure,
@@ -1052,6 +1061,7 @@ private data class WeatherOwnerRequirement(
     val settings: WidgetSettings,
     val bindingFingerprint: String,
     val force: Boolean,
+    val forecastRequested: Boolean = false,
 )
 
 
@@ -1070,9 +1080,13 @@ internal suspend fun executeWeatherRefresh(
     fetchWeather: suspend (Double, Double) -> com.tksapec.ywidget.network.CurrentWeather,
     isTransientFailure: (Throwable) -> Boolean,
     fetchCompletedAtMillis: () -> Long = System::currentTimeMillis,
+    fetchForecast: suspend (Double, Double) -> com.tksapec.ywidget.data.WeatherForecastSnapshot = { _, _ ->
+        throw IllegalStateException("Forecast fetch is not configured")
+    },
 ): WeatherRefreshSummary {
 
     val now = nowMillis
+    val commonSettings = preferences.currentSettings()
     val settingsById = liveWidgetIds.sorted().associateWith { id -> preferences.currentSettingsForWidget(id) }
     val forcedManual = manualRequests.filter { it.weather }
     val requirements = mutableListOf<Pair<Int?, WidgetSettings>>()
@@ -1089,13 +1103,14 @@ internal suspend fun executeWeatherRefresh(
         forcedManual.mapNotNull { it.appWidgetId }.distinct().forEach { id -> settingsById[id]?.let { requirements += id to it } }
     }
     val distinct = requirements.map { (id, settings) ->
-        val ownerId = id.takeIf { settings.personalizationEnabled }
+        val isCommonOwner = !settings.personalizationEnabled || settingsUseCommonWeatherCache(commonSettings, settings)
+        val ownerId = id.takeIf { settings.personalizationEnabled && !isCommonOwner }
         val incarnation = settings.widgetInstanceIncarnation.takeIf { ownerId != null }
         val revision = settings.widgetConfigRevision.takeIf { ownerId != null }
             ?: preferences.effectiveCommonWeatherRevision(settings)
         val token = if (ownerId == null) "common" else "widget:$ownerId:$incarnation"
         val manuallyRequested = forcedManual.any { request ->
-            manualRequestOwnerToken(request, request.appWidgetId?.let(settingsById::get)) == token
+            manualRequestOwnerToken(request, request.appWidgetId?.let(settingsById::get), commonSettings) == token
         }
         WeatherOwnerRequirement(
             token = token,
@@ -1106,7 +1121,14 @@ internal suspend fun executeWeatherRefresh(
             bindingFingerprint = preferences.effectiveWeatherSettingsFingerprint(settings),
             force = manualInvocation || manuallyRequested || targetWidgetId > 0 || !dueOnly,
         )
-    }.distinctBy { it.token }.filter { requirement ->
+    }.groupBy { it.token }.map { (_, sameOwner) ->
+        val first = sameOwner.first()
+        // Forecast is an opt-in consumer property, not part of the shared
+        // current-weather owner identity. Preserve demand from any consumer.
+        first.copy(settings = first.settings.copy(
+            weatherForecastEnabled = sameOwner.any { it.settings.weatherForecastEnabled },
+        ), force = sameOwner.any { it.force }, forecastRequested = sameOwner.any { it.settings.weatherForecastEnabled })
+    }.filter { requirement ->
         requirement.settings.weatherEnabled && requirement.settings.weatherLocationMode != WeatherLocationMode.Disabled
     }
     // Resolve all consumers so a longer-interval owner can bind to data fetched
@@ -1283,16 +1305,81 @@ internal suspend fun executeWeatherRefresh(
             retryPending = previousBinding?.retryPending ?: false,
         )
     }
-    val saved = preferences.saveSharedWeatherCache(updatedResults.values.toList(), updatedBindings, expectedGeneration)
+
+    // Forecast acquisition is opt-in and shares the normal weather run, owner
+    // bindings, location resolution, and per-region cache. It never runs for an
+    // owner whose forecast setting is off.
+    val forecastItems = resolved.filter { it.requirement.forecastRequested || it.requirement.settings.weatherForecastEnabled }
+    val forecastGroups = forecastItems.groupBy { weatherForecastRequestKey(it.target.latitude, it.target.longitude) }
+    val forecastErrors = mutableMapOf<String, String>()
+    val forecastRequests = forecastGroups.mapNotNull { (key, owners) ->
+        val old = oldResults[key]
+        val fetchedAt = old?.forecast?.fetchedAtMillis ?: 0L
+        val due = owners.any { owner ->
+            owner.requirement.force || fetchedAt <= 0L || fetchedAt > now ||
+                now - fetchedAt >= owner.requirement.settings.updateIntervalMinutes.coerceAtLeast(1L) * 60_000L
+        }
+        if (!due) null else key to owners
+    }.sortedWith(compareBy<Pair<String, List<ResolvedWeatherRequirement>>> { (_, owners) ->
+        oldResults[weatherForecastRequestKey(owners.first().target.latitude, owners.first().target.longitude)]
+            ?.forecast?.fetchedAtMillis ?: 0L
+    }.thenBy { it.first })
+    for ((key, owners) in forecastRequests.take(16)) {
+        try {
+            val point = owners.first()
+            val forecast = fetchForecast(point.target.latitude, point.target.longitude)
+            require(com.tksapec.ywidget.data.isValidWeatherForecast(forecast))
+            updatedResults[key] = SharedWeatherResultRecord(
+                requestKey = key,
+                fetchedAtMillis = forecast.fetchedAtMillis,
+                forecast = forecast,
+            )
+        } catch (error: CancellationException) {
+            preferences.clearSharedWeatherRefreshing(expectedGeneration)
+            throw error
+        } catch (error: Exception) {
+            val message = userFacingWeatherErrorMessage(error)
+            forecastErrors[key] = message
+            val old = oldResults[key]
+            updatedResults[key] = (old ?: SharedWeatherResultRecord(key)).copy(
+                lastError = message,
+                refreshing = false,
+                refreshGeneration = null,
+            )
+            val retryAllowed = isTransientFailure(error) && shouldRetryTransientFailure(true, runAttemptCount)
+            if (retryAllowed) {
+                retry = true
+                retryOwnerTokens += owners.map { it.requirement.token }
+            }
+        }
+    }
+    val forecastBindings = updatedBindings.map { binding ->
+        val owner = resolved.firstOrNull {
+            it.requirement.appWidgetId == binding.appWidgetId && it.requirement.incarnation == binding.incarnation &&
+                it.requirement.revision == binding.configRevision
+        } ?: return@map binding
+        val key = owner.takeIf { it.requirement.settings.weatherForecastEnabled }
+            ?.let { weatherForecastRequestKey(it.target.latitude, it.target.longitude) }
+        binding.copy(
+            forecastRequestKey = key,
+            forecastError = key?.let(forecastErrors::get),
+        )
+    }
+    val saved = preferences.saveSharedWeatherCache(updatedResults.values.toList(), forecastBindings, expectedGeneration)
     if (!saved && preferences.currentSettings().refreshGeneration == expectedGeneration) {
         failed++
         preferences.clearSharedWeatherRefreshing(expectedGeneration)
     }
+    val deferredForecastOwnerTokens = forecastRequests.drop(16).flatMapTo(mutableSetOf()) { (_, owners) ->
+        owners.map { it.requirement.token }
+    }
     val durableTerminalOwnerTokens = completedWeatherOwnersForManualProgress(
-        completedOwnerTokens, retryOwnerTokens, saved,
+        completedOwnerTokens - deferredForecastOwnerTokens,
+        retryOwnerTokens + deferredForecastOwnerTokens,
+        saved,
     )
     val completedManualRequestIds = forcedManual.filter { request ->
-        manualRequestOwnerToken(request, request.appWidgetId?.let(settingsById::get)) in durableTerminalOwnerTokens
+        manualRequestOwnerToken(request, request.appWidgetId?.let(settingsById::get), commonSettings) in durableTerminalOwnerTokens
     }.mapTo(mutableSetOf()) { it.requestId }
     return WeatherRefreshSummary(
         successCount = successful,
@@ -1321,7 +1408,9 @@ internal data class WeatherRefreshSummary(
 internal fun manualRequestOwnerToken(
     request: com.tksapec.ywidget.data.ManualRefreshRequest,
     settings: WidgetSettings? = null,
-): String = if (request.appWidgetId == null || settings?.personalizationEnabled != true) "common"
+    commonSettings: WidgetSettings? = null,
+): String = if (request.appWidgetId == null || settings?.personalizationEnabled != true ||
+    commonSettings != null && com.tksapec.ywidget.data.settingsUseCommonWeatherCache(commonSettings, settings)) "common"
 else "widget:${request.appWidgetId}:${request.incarnation}"
 
 internal fun completedWeatherOwnersForManualProgress(
@@ -1350,4 +1439,13 @@ internal fun selectCurrentWeatherTarget(
         )
     }
     error(CURRENT_LOCATION_UNAVAILABLE_MESSAGE)
+}
+
+internal fun terminalManualNewsCategories(
+    requested: Set<NewsCategory>,
+    retryable: Set<NewsCategory>,
+    runAttemptCount: Int,
+): Set<NewsCategory> {
+    val stillRetrying = retryable.takeIf { shouldRetryTransientFailure(it.isNotEmpty(), runAttemptCount) }.orEmpty()
+    return requested - stillRetrying
 }

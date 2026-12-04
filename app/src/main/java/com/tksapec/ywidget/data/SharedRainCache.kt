@@ -20,6 +20,9 @@ data class SharedRainRecord(
     val retryPending: Boolean = false,
     val refreshing: Boolean = false,
     val refreshGeneration: Long? = null,
+    val timeline: List<RainTimelineEntry> = emptyList(),
+    val predictedStartAtMillis: Long? = null,
+    val predictedEndAtMillis: Long? = null,
 )
 
 @Serializable
@@ -55,6 +58,9 @@ data class ProjectedRain(
     val lastError: String?,
     val retryPending: Boolean,
     val refreshing: Boolean,
+    val timeline: List<RainTimelineEntry> = emptyList(),
+    val predictedStartAtMillis: Long? = null,
+    val predictedEndAtMillis: Long? = null,
 )
 
 internal fun rainRequestKey(latitude: Double, longitude: Double): String {
@@ -88,6 +94,15 @@ internal fun isValidSharedRainCache(envelope: SharedRainCacheEnvelope): Boolean 
             !isOpaqueRainKey(record.requestKey) || RainAlertLevel.entries.none { it.name == record.level } ||
                 record.updatedAtMillis < 0L || record.lastAttemptAtMillis < 0L || record.minutesUntilRain?.let { it !in 0..180 } == true ||
                 record.rainAtMillis?.let { it < 0L } == true ||
+                record.predictedStartAtMillis?.let { it <= 0L } == true || record.predictedEndAtMillis?.let { it <= 0L } == true ||
+                record.timeline.size > MAX_RAIN_TIMELINE_POINTS || record.timeline.any { point ->
+                    point.probeId !in setOf("center", "n", "ne", "e", "se", "s", "sw", "w", "nw") ||
+                        point.type !in setOf("Observation", "Forecast") || point.timestampMillis <= 0L ||
+                        !point.rainfallMmPerHour.isFinite() || point.rainfallMmPerHour !in 0.0..500.0
+                } || record.timeline.zipWithNext().any { (a, b) -> b.timestampMillis < a.timestampMillis } ||
+                record.timeline.map { Triple(it.probeId, it.type, it.timestampMillis) }.distinct().size != record.timeline.size ||
+                (record.predictedStartAtMillis != null && record.predictedEndAtMillis != null &&
+                    record.predictedEndAtMillis < record.predictedStartAtMillis) ||
                 record.rainfallMmPerHour?.let { !it.isFinite() || it !in 0.0..500.0 } == true ||
                 record.refreshGeneration?.let { it < 0L } == true ||
                 (record.lastError != null && safeStoredRainAlertError(record.lastError) != record.lastError)
@@ -126,6 +141,9 @@ internal fun projectSharedRain(
         lastError = binding.unresolvedError ?: result?.lastError,
         retryPending = binding.retryPending || result?.retryPending == true,
         refreshing = binding.refreshing || result?.refreshing == true,
+        timeline = result?.timeline.orEmpty(),
+        predictedStartAtMillis = result?.predictedStartAtMillis,
+        predictedEndAtMillis = result?.predictedEndAtMillis,
     )
 }
 
@@ -135,7 +153,25 @@ internal fun boundSharedRainCache(envelope: SharedRainCacheEnvelope): SharedRain
     val records = envelope.records.distinctBy { it.requestKey }
         .sortedWith(compareByDescending<SharedRainRecord> { it.requestKey in keys }.thenByDescending { it.updatedAtMillis })
         .take(MAX_SHARED_RAIN_RECORDS)
-    return SharedRainCacheEnvelope(records = records, bindings = bindings)
+    var boundedRecords = records.map { record ->
+        if (record.timeline.size <= MAX_RAIN_TIMELINE_POINTS) record else record.copy(
+            timeline = record.timeline.sortedBy { it.timestampMillis }.takeLast(MAX_RAIN_TIMELINE_POINTS),
+        )
+    }
+    var candidate = SharedRainCacheEnvelope(records = boundedRecords, bindings = bindings)
+    while (boundedRecords.isNotEmpty() && encodeSharedRainCache(candidate) == null) {
+        val mostVerboseIndex = boundedRecords.indices.maxByOrNull { boundedRecords[it].timeline.size } ?: break
+        val record = boundedRecords[mostVerboseIndex]
+        if (record.timeline.isNotEmpty()) {
+            boundedRecords = boundedRecords.toMutableList().also { list ->
+                list[mostVerboseIndex] = record.copy(timeline = record.timeline.drop(1))
+            }
+        } else {
+            boundedRecords = boundedRecords.dropLast(1)
+        }
+        candidate = SharedRainCacheEnvelope(records = boundedRecords, bindings = bindings)
+    }
+    return candidate
 }
 
 internal fun expireStaleSharedRainRecords(envelope: SharedRainCacheEnvelope, nowMillis: Long): SharedRainCacheEnvelope =
@@ -154,6 +190,9 @@ internal fun expireStaleSharedRainRecords(envelope: SharedRainCacheEnvelope, now
             rainAtMillis = null,
             rainfallMmPerHour = null,
             nearbyOnly = false,
+            timeline = emptyList(),
+            predictedStartAtMillis = null,
+            predictedEndAtMillis = null,
         ) else record
     })
 
@@ -163,3 +202,4 @@ internal const val SHARED_RAIN_CACHE_SCHEMA = 1
 internal const val MAX_SHARED_RAIN_RECORDS = 65
 internal const val MAX_SHARED_RAIN_BINDINGS = 65
 internal const val MAX_SHARED_RAIN_CACHE_BYTES = 128 * 1024
+internal const val MAX_RAIN_TIMELINE_POINTS = 32

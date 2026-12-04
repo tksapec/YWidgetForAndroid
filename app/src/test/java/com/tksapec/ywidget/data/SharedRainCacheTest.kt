@@ -35,7 +35,37 @@ class SharedRainCacheTest {
             SharedRainRecord(freshKey, RainAlertLevel.Soon.name, 25, at + 1_500_000L, 1.0, false, at - 1_000L),
         )), at)
         assertEquals(RainAlertLevel.None.name, result.records.first { it.requestKey == expiredKey }.level)
+        assertNull(result.records.first { it.requestKey == expiredKey }.predictedStartAtMillis)
         assertEquals(RainAlertLevel.Soon.name, result.records.first { it.requestKey == freshKey }.level)
+    }
+
+    @Test fun expiryAlsoClearsPredictionsAndTimeline() {
+        val key = rainRequestKey(35.0, 139.0)
+        val at = 10_000_000L
+        val point = RainTimelineEntry("center", "Forecast", at, 1.0)
+        val result = expireStaleSharedRainRecords(SharedRainCacheEnvelope(records = listOf(
+            SharedRainRecord(key, RainAlertLevel.Raining.name, updatedAtMillis = at - 1_000_000L,
+                timeline = listOf(point), predictedStartAtMillis = at, predictedEndAtMillis = at + 1_000L),
+        )), at).records.single()
+        assertTrue(result.timeline.isEmpty())
+        assertNull(result.predictedStartAtMillis)
+        assertNull(result.predictedEndAtMillis)
+    }
+
+    @Test fun boundedMaximumEnvelopeEncodesWithinStorageLimit() {
+        val records = (0 until MAX_SHARED_RAIN_RECORDS).map { index ->
+            val key = rainRequestKey(30.0 + index / 100.0, 130.0)
+            val points = (0 until 120).map { point ->
+                RainTimelineEntry("center", "Forecast", 1_000_000L + point * 60_000L, point / 10.0)
+            }
+            SharedRainRecord(key, RainAlertLevel.Soon.name, updatedAtMillis = 10_000L + index, timeline = points)
+        }
+        val bindings = records.mapIndexed { index, record -> SharedRainBinding(index + 1, "instance-$index", 1L, record.requestKey) }
+        val bounded = boundSharedRainCache(SharedRainCacheEnvelope(records = records, bindings = bindings))
+        val encoded = encodeSharedRainCache(bounded)
+        assertNotNull(encoded)
+        assertTrue(encoded!!.toByteArray(Charsets.UTF_8).size <= MAX_SHARED_RAIN_CACHE_BYTES)
+        assertTrue(bounded.records.all { it.timeline.size <= MAX_RAIN_TIMELINE_POINTS })
     }
 
     @Test fun bindingCapacityRetainsCommonOwnerAlongsideAllPersonalOwners() {

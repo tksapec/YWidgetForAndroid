@@ -51,6 +51,14 @@ internal data class RainObservation(
     val rainfallMmPerHour: Double,
 )
 
+@kotlinx.serialization.Serializable
+data class RainTimelineEntry(
+    val probeId: String,
+    val type: String,
+    val timestampMillis: Long,
+    val rainfallMmPerHour: Double,
+)
+
 data class RainAlertState(
     val level: RainAlertLevel,
     val minutesUntilRain: Int? = null,
@@ -58,6 +66,9 @@ data class RainAlertState(
     val rainfallMmPerHour: Double? = null,
     val nearbyOnly: Boolean = false,
     val updatedAtMillis: Long,
+    val timeline: List<RainTimelineEntry> = emptyList(),
+    val predictedStartAtMillis: Long? = null,
+    val predictedEndAtMillis: Long? = null,
 ) {
     val isActive: Boolean
         get() = level != RainAlertLevel.None
@@ -134,10 +145,32 @@ internal fun evaluateRainAlert(
     observations: List<RainObservation>,
     evaluatedAtMillis: Long,
 ): RainAlertState {
+    val timeline = observations.asSequence()
+        .filter { it.probeId.length <= 8 && it.timestampMillis > 0L && it.rainfallMmPerHour.isFinite() && it.rainfallMmPerHour in 0.0..500.0 }
+        .sortedWith(compareBy<RainObservation> { it.timestampMillis }.thenBy { it.probeId }.thenBy { it.type.name })
+        .take(120)
+        .map { RainTimelineEntry(it.probeId, it.type.name, it.timestampMillis, it.rainfallMmPerHour) }
+        .toList()
+    val centerForecast = observations.asSequence()
+        .filter { it.probeId == RAIN_CENTER_PROBE_ID && it.type == RainObservationType.Forecast &&
+            it.timestampMillis >= evaluatedAtMillis && it.timestampMillis <= evaluatedAtMillis + RAIN_CENTER_FORECAST_HORIZON_MINUTES * MINUTE_MILLIS }
+        .sortedBy { it.timestampMillis }
+        .toList()
+    val currentlyRainingAtCenter = observations.asSequence()
+        .filter { it.probeId == RAIN_CENTER_PROBE_ID && it.type == RainObservationType.Observation && it.timestampMillis <= evaluatedAtMillis }
+        .maxByOrNull { it.timestampMillis }
+        ?.rainfallMmPerHour?.let { it >= RAIN_ALERT_THRESHOLD_MM_PER_HOUR } == true
+    val predictedStart = if (currentlyRainingAtCenter) null else
+        centerForecast.firstOrNull { it.rainfallMmPerHour >= RAIN_ALERT_THRESHOLD_MM_PER_HOUR }?.timestampMillis
+    val endSearchStart = predictedStart ?: evaluatedAtMillis.takeIf { currentlyRainingAtCenter }
+    val predictedEnd = endSearchStart?.let { start ->
+        centerForecast.firstOrNull { it.timestampMillis > start && it.rainfallMmPerHour < RAIN_ALERT_THRESHOLD_MM_PER_HOUR }?.timestampMillis
+    }
     val baseTimestamp = observations
         .filter { it.probeId == RAIN_CENTER_PROBE_ID && it.type == RainObservationType.Observation }
         .maxOfOrNull { it.timestampMillis }
-        ?: return RainAlertState(RainAlertLevel.None, updatedAtMillis = evaluatedAtMillis)
+        ?: return RainAlertState(RainAlertLevel.None, updatedAtMillis = evaluatedAtMillis, timeline = timeline,
+            predictedStartAtMillis = predictedStart, predictedEndAtMillis = predictedEnd)
 
     val currentCenter = observations
         .filter {
@@ -155,6 +188,9 @@ internal fun evaluateRainAlert(
             rainfallMmPerHour = currentCenter.rainfallMmPerHour,
             nearbyOnly = false,
             updatedAtMillis = evaluatedAtMillis,
+            timeline = timeline,
+            predictedStartAtMillis = predictedStart,
+            predictedEndAtMillis = predictedEnd,
         )
     }
 
@@ -186,7 +222,8 @@ internal fun evaluateRainAlert(
     val candidate = candidates.minWithOrNull(
         compareBy<RainCandidate> { it.minutesUntilRain }
             .thenBy { it.nearbyOnly },
-    ) ?: return RainAlertState(RainAlertLevel.None, updatedAtMillis = evaluatedAtMillis)
+    ) ?: return RainAlertState(RainAlertLevel.None, updatedAtMillis = evaluatedAtMillis, timeline = timeline,
+        predictedStartAtMillis = predictedStart, predictedEndAtMillis = predictedEnd)
 
     val level = levelForMinutes(candidate.minutesUntilRain)
     return RainAlertState(
@@ -196,6 +233,9 @@ internal fun evaluateRainAlert(
         rainfallMmPerHour = candidate.rainfallMmPerHour,
         nearbyOnly = candidate.nearbyOnly,
         updatedAtMillis = evaluatedAtMillis,
+        timeline = timeline,
+        predictedStartAtMillis = predictedStart,
+        predictedEndAtMillis = predictedEnd,
     )
 }
 

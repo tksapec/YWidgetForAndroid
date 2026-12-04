@@ -36,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -73,6 +74,7 @@ import com.tksapec.ywidget.work.RefreshWorker
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -107,6 +109,7 @@ class MainActivity : ComponentActivity() {
                 fixedLocationQueryOverride = current.fixedLocationQueryOverride,
                 rainAlertEnabledOverride = current.rainAlertEnabledOverride,
                 updateIntervalMinutesOverride = current.updateIntervalMinutesOverride,
+                weatherForecastEnabledOverride = current.weatherForecastEnabledOverride,
             )
             val result = preferences.updateInstanceUserWidgetConfig(
                 id,
@@ -381,6 +384,29 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
+                        onWeatherForecastEnabledChanged = { enabled ->
+                            lifecycleScope.launch {
+                                settingsOperationMessage.value = "天気予報設定を保存しています…"
+                                try {
+                                    if (selectedWidgetId > 0) {
+                                        saveInstanceConfig(selectedWidgetId, state.settings) {
+                                            it.copy(weatherForecastEnabledOverride = enabled)
+                                        }
+                                        if (enabled == true) RefreshWorker.enqueueImmediateForWidget(this@MainActivity, selectedWidgetId)
+                                    } else {
+                                        if (enabled != null) preferences.updateWeatherForecastEnabled(enabled)
+                                        if (enabled == true && hasPlacedWidgets()) enqueueImmediateRefresh()
+                                    }
+                                    settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity))
+                                        if (enabled == true) "時間別・週間予報を有効にしました" else "天気予報を更新しました"
+                                    else "設定を保存しましたが、ウィジェット表示を更新できませんでした"
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    settingsOperationMessage.value = "天気予報設定を保存または更新予約できませんでした"
+                                }
+                            }
+                        },
                         onFixedLocationSaved = { query, report ->
                             val targetWidgetId = selectedWidgetId
                             lifecycleScope.launch {
@@ -584,6 +610,7 @@ private fun SettingsScreen(
     onIntervalSelected: (Long?, (String?) -> Unit) -> Unit,
     onWeatherLocationModeSelected: (WeatherLocationMode?) -> Unit,
     onRainAlertEnabledChanged: (Boolean?) -> Unit,
+    onWeatherForecastEnabledChanged: (Boolean?) -> Unit,
     onFixedLocationSaved: (String, (FixedLocationSaveResult) -> Unit) -> Unit,
     onLauncherAppSlotsChanged: (List<LauncherAppSlot>, (String?) -> Unit) -> Unit,
     onRefreshStateReset: () -> Unit,
@@ -631,6 +658,8 @@ private fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var diagnosticsExpanded by remember { mutableStateOf(false) }
+    var forecastDetailsVisible by rememberSaveable { mutableStateOf(false) }
+    var rainDetailsVisible by rememberSaveable { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
@@ -769,6 +798,42 @@ private fun SettingsScreen(
 
         Text("天気・雨予報", style = MaterialTheme.typography.titleMedium)
 
+        SettingBlock(label = "時間別・週間天気予報") {
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                    value = settings.weatherForecastEnabled,
+                    enabled = settings.weatherLocationMode != WeatherLocationMode.Disabled &&
+                        (selectedWidgetId == 0 || settings.personalizationEnabled),
+                    role = Role.Switch,
+                    onValueChange = onWeatherForecastEnabledChanged,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked = settings.weatherForecastEnabled, onCheckedChange = null,
+                    enabled = settings.weatherLocationMode != WeatherLocationMode.Disabled &&
+                        (selectedWidgetId == 0 || settings.personalizationEnabled))
+                Text("時間別・週間予報を取得")
+            }
+            Text("初期設定はOFFです。ONにすると、既存の天気更新時に同じ地域の予報を共有取得します。現在のウィジェット表示領域は変更しません。")
+            if (selectedWidgetId > 0 && settings.personalizationEnabled) {
+                Text(if (settings.weatherForecastEnabledOverride == null) "共通設定を継承中" else "このウィジェットの個別設定")
+                if (settings.weatherForecastEnabledOverride != null) {
+                    OutlinedButton(onClick = { onWeatherForecastEnabledChanged(null) }) { Text("共通設定に戻す") }
+                }
+            }
+            if (settings.weatherForecastEnabled) {
+                OutlinedButton(onClick = { forecastDetailsVisible = true }) { Text("時間別・週間予報の詳細") }
+                settings.weatherForecastError?.let { Text("予報を更新できませんでした: $it", color = MaterialTheme.colorScheme.error) }
+            }
+        }
+
+        if (forecastDetailsVisible) {
+            ForecastDetailsDialog(settings = settings, onDismiss = { forecastDetailsVisible = false })
+        }
+        if (rainDetailsVisible) {
+            RainTimelineDetailsDialog(settings = settings, onDismiss = { rainDetailsVisible = false })
+        }
+
         SettingBlock(label = "天気地域") {
             WeatherLocationSelector(
                 selected = settings.weatherLocationMode,
@@ -832,6 +897,9 @@ private fun SettingsScreen(
                 if (settings.rainAlertEnabledOverride != null) {
                     OutlinedButton(onClick = { onRainAlertEnabledChanged(null) }) { Text("雨予報を共通設定に戻す") }
                 }
+            }
+            if (settings.rainAlertEnabled) {
+                OutlinedButton(onClick = { rainDetailsVisible = true }) { Text("降雨予測・雨量グラフ") }
             }
         }
 
@@ -945,6 +1013,96 @@ private fun SettingsScreen(
             }
             if (diagnosticsExpanded) {
                 RefreshDiagnostics(settings)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ForecastDetailsDialog(settings: WidgetSettings, onDismiss: () -> Unit) {
+    val forecast = settings.weatherForecast
+    val timeZone = remember(forecast?.timezone) { TimeZone.getTimeZone(forecast?.timezone ?: "UTC") }
+    val hourFormat = remember(timeZone) { SimpleDateFormat("EEE HH:mm", Locale.JAPAN).apply { this.timeZone = timeZone } }
+    val dayFormat = remember(timeZone) { SimpleDateFormat("M/d (E)", Locale.JAPAN).apply { this.timeZone = timeZone } }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().heightIn(max = 640.dp),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("天気予報", style = MaterialTheme.typography.titleLarge)
+                Text("${settings.locationLabel ?: settings.fixedLocationQuery.ifBlank { "選択地域" }} · ${forecast?.timezone ?: "時刻未取得"}")
+                if (forecast == null) {
+                    Text(settings.weatherForecastError ?: "予報を読み込んでいます。次の天気更新後に表示します。")
+                } else {
+                    Text("更新 ${hourFormat.format(Date(forecast.fetchedAtMillis))} · 気温 ℃ · 降水確率 %")
+                    Text("時間別（最大24時間）", style = MaterialTheme.typography.titleMedium)
+                    forecast.hourly.forEach { hour ->
+                        Text("${hourFormat.format(Date(hour.validAtMillis))}  ${hour.weatherCode?.let { "WMO $it" } ?: "天気 —"}  " +
+                            "${hour.temperatureCelsius?.let { "%.1f℃".format(Locale.ROOT, it) } ?: "気温 —"}  " +
+                            "${hour.precipitationProbabilityPercent?.let { "降水確率 $it%" } ?: "降水確率 —"}",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text("週間（最大7日）", style = MaterialTheme.typography.titleMedium)
+                    forecast.daily.forEach { day ->
+                        Text("${dayFormat.format(Date(day.validAtMillis))}  ${day.weatherCode?.let { "WMO $it" } ?: "天気 —"}  " +
+                            "${day.minimumCelsius?.let { "最低 %.1f℃".format(Locale.ROOT, it) } ?: "最低 —"}  " +
+                            "${day.maximumCelsius?.let { "最高 %.1f℃".format(Locale.ROOT, it) } ?: "最高 —"}",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text("Weather code は WMO番号です。Open-Meteoの予報値であり、降雨開始・終了の雨量予測とは異なります。",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("閉じる") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RainTimelineDetailsDialog(settings: WidgetSettings, onDismiss: () -> Unit) {
+    val zone = remember { TimeZone.getTimeZone("Asia/Tokyo") }
+    val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.JAPAN).apply { timeZone = zone } }
+    val points = settings.rainTimeline.filter { it.probeId == "center" }.sortedBy { it.timestampMillis }
+    val nearbyHasRain = settings.rainTimeline.any { it.probeId != "center" && it.type == "Forecast" && it.rainfallMmPerHour >= 0.5 }
+    val stale = settings.rainAlertUpdatedAtMillis <= 0L || System.currentTimeMillis() - settings.rainAlertUpdatedAtMillis > 45 * 60_000L
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().heightIn(max = 640.dp),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("降雨予測・雨量グラフ", style = MaterialTheme.typography.titleLarge)
+                Text("${settings.locationLabel ?: settings.fixedLocationQuery.ifBlank { "選択地域" }} · Yahoo! 気象情報")
+                if (stale) Text("データが古いか未取得のため、開始・終了時刻は不明です。")
+                else {
+                    val start = settings.rainPredictedStartAtMillis
+                    val end = settings.rainPredictedEndAtMillis
+                    Text("中心地点: ${start?.let { "開始見込み ${timeFormat.format(Date(it))}" } ?: if (settings.rainAlertLevel == com.tksapec.ywidget.data.RainAlertLevel.Raining) "現在降雨中" else "開始見込み 不明"}")
+                    Text("中心地点: ${end?.let { "終了見込み ${timeFormat.format(Date(it))}" } ?: "終了見込み 不明 (予報内に弱雨への変化なし)"}")
+                    Text("閾値 0.5 mm/h · 予報範囲 最大60分 · 降水強度であり実雨量ではありません。")
+                }
+                Text("中心地点の時系列 (mm/h)", style = MaterialTheme.typography.titleMedium)
+                if (points.isEmpty()) Text("中心地点の時系列は未取得です。")
+                points.forEach { point ->
+                    val barCount = (point.rainfallMmPerHour * 2).toInt().coerceIn(0, 24)
+                    val seriesType = if (point.type == "Observation") "観測" else "予測"
+                    Text("${timeFormat.format(Date(point.timestampMillis))} $seriesType  ${"█".repeat(barCount)} " +
+                        "%.2f mm/h".format(Locale.ROOT, point.rainfallMmPerHour), style = MaterialTheme.typography.bodySmall)
+                }
+                Text(if (nearbyHasRain) "周辺8地点では0.5 mm/h以上の予報値があります。中心地点の値には合算していません。"
+                    else "周辺8地点に0.5 mm/h以上の予報値はありません。", style = MaterialTheme.typography.bodySmall)
+                Text("█の長さは中心地点の降水強度を表します。観測と予測はラベルで区別します。周辺地点の値を中心地点の雨量として扱いません。",
+                    style = MaterialTheme.typography.bodySmall)
+                Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("閉じる") }
             }
         }
     }

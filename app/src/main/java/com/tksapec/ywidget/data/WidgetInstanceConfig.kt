@@ -31,6 +31,7 @@ data class WidgetInstanceConfigRecord(
     val fixedLocationQueryOverride: String? = null,
     val rainAlertEnabledOverride: Boolean? = null,
     val updateIntervalMinutesOverride: Long? = null,
+    val weatherForecastEnabledOverride: Boolean? = null,
 )
 
 @Serializable
@@ -127,6 +128,7 @@ internal fun WidgetInstanceConfigRecord.toUserWidgetConfig(): UserWidgetConfig =
     fixedLocationQueryOverride = fixedLocationQueryOverride,
     rainAlertEnabledOverride = rainAlertEnabledOverride,
     updateIntervalMinutesOverride = updateIntervalMinutesOverride,
+    weatherForecastEnabledOverride = weatherForecastEnabledOverride,
 )
 
 internal fun isValidUserWidgetConfig(config: UserWidgetConfig): Boolean =
@@ -144,6 +146,7 @@ data class UserWidgetConfig(
     val fixedLocationQueryOverride: String? = null,
     val rainAlertEnabledOverride: Boolean? = null,
     val updateIntervalMinutesOverride: Long? = null,
+    val weatherForecastEnabledOverride: Boolean? = null,
 )
 
 private fun isSafeWidgetConfigText(value: String, maxChars: Int): Boolean =

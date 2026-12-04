@@ -58,6 +58,7 @@ classpath="$android_jar:$temp/generated-classes:$project_runtime_cp:$dependency_
 compiler_cp="$compiler:$stdlib:$script_runtime:$reflect:$trove:$annotations:$coroutines"
 core_sources=(
   app/src/main/java/com/tksapec/ywidget/data/Models.kt
+  app/src/main/java/com/tksapec/ywidget/data/WeatherForecast.kt
   app/src/main/java/com/tksapec/ywidget/data/RainAlert.kt
   app/src/main/java/com/tksapec/ywidget/data/RefreshPolicy.kt
   app/src/main/java/com/tksapec/ywidget/data/PersistedSettingsSafety.kt
@@ -74,7 +75,7 @@ core_sources=(
   -classpath "$classpath" -d "$temp/core-classes" "${core_sources[@]}"
 
 mapfile -d '' app_sources < <(find app/src/main/java -type f -name '*.kt' \
-  ! -path '*/data/Models.kt' ! -path '*/data/RainAlert.kt' ! -path '*/data/RefreshPolicy.kt' \
+  ! -path '*/data/Models.kt' ! -path '*/data/WeatherForecast.kt' ! -path '*/data/RainAlert.kt' ! -path '*/data/RefreshPolicy.kt' \
   ! -path '*/data/PersistedSettingsSafety.kt' ! -path '*/network/HttpTransport.kt' \
   ! -path '*/network/JsonComplexity.kt' ! -path '*/network/RssClient.kt' \
   ! -path '*/network/WeatherClient.kt' ! -path '*/network/YahooRainClient.kt' \

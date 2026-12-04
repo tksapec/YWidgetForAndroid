@@ -7,6 +7,52 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RainAlertTest {
+    @Test
+    fun centerForecastTimelineProducesBoundedStartAndEndWithoutUsingNearbyAsCenter() {
+        val now = 1_000_000L
+        val state = evaluateRainAlert(
+            listOf(
+                RainObservation(RAIN_CENTER_PROBE_ID, RainObservationType.Observation, now - 300_000L, 0.0),
+                RainObservation(RAIN_CENTER_PROBE_ID, RainObservationType.Forecast, now + 300_000L, 0.8),
+                RainObservation(RAIN_CENTER_PROBE_ID, RainObservationType.Forecast, now + 600_000L, 0.7),
+                RainObservation(RAIN_CENTER_PROBE_ID, RainObservationType.Forecast, now + 900_000L, 0.0),
+                RainObservation("n", RainObservationType.Forecast, now + 300_000L, 10.0),
+            ),
+            now,
+        )
+        assertEquals(now + 300_000L, state.predictedStartAtMillis)
+        assertEquals(now + 900_000L, state.predictedEndAtMillis)
+        assertEquals(5, state.timeline.size)
+        assertEquals("n", state.timeline.first { it.probeId == "n" }.probeId)
+    }
+
+    @Test
+    fun missingCenterForecastWindowReturnsUnknownStartAndEnd() {
+        val now = 2_000_000L
+        val state = evaluateRainAlert(
+            listOf(
+                RainObservation(RAIN_CENTER_PROBE_ID, RainObservationType.Observation, now - 60_000L, 0.0),
+                RainObservation("n", RainObservationType.Forecast, now + 300_000L, 2.0),
+            ), now,
+        )
+        assertNull(state.predictedStartAtMillis)
+        assertNull(state.predictedEndAtMillis)
+    }
+
+    @Test
+    fun ongoingCenterRainHasUnknownStartButCanPredictItsEnd() {
+        val now = 3_000_000L
+        val state = evaluateRainAlert(
+            listOf(
+                RainObservation(RAIN_CENTER_PROBE_ID, RainObservationType.Observation, now - 60_000L, 1.0),
+                RainObservation(RAIN_CENTER_PROBE_ID, RainObservationType.Forecast, now + 300_000L, 0.7),
+                RainObservation(RAIN_CENTER_PROBE_ID, RainObservationType.Forecast, now + 600_000L, 0.0),
+            ), now,
+        )
+        assertNull(state.predictedStartAtMillis)
+        assertEquals(now + 600_000L, state.predictedEndAtMillis)
+    }
+
     @Test fun rainProbeBuilderRejectsInvalidCoordinatesAndPreservesNineUniqueProbes() {
         assertEquals(9, buildRainProbePoints(89.99, 179.99).map { it.id }.toSet().size)
         assertEquals(9, buildRainProbePoints(89.99, 179.99).size)

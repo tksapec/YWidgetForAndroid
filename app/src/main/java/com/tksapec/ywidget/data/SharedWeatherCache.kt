@@ -17,6 +17,7 @@ data class SharedWeatherResultRecord(
     val retryPending: Boolean = false,
     val refreshing: Boolean = false,
     val refreshGeneration: Long? = null,
+    val forecast: WeatherForecastSnapshot? = null,
 )
 
 @Serializable
@@ -31,6 +32,8 @@ data class SharedWeatherBinding(
     val retryPending: Boolean = false,
     val refreshing: Boolean = false,
     val refreshGeneration: Long? = null,
+    val forecastRequestKey: String? = null,
+    val forecastError: String? = null,
 )
 
 @Serializable
@@ -51,6 +54,8 @@ data class ProjectedWeather(
     val refreshing: Boolean,
     val retryPending: Boolean,
     val lastError: String?,
+    val forecast: WeatherForecastSnapshot? = null,
+    val forecastError: String? = null,
 )
 
 internal fun weatherRequestKey(latitude: Double, longitude: Double): String {
@@ -58,6 +63,13 @@ internal fun weatherRequestKey(latitude: Double, longitude: Double): String {
     val canonical = "open-meteo:v1:forecast|current=temperature_2m,weather_code|timezone=UTC|timeformat=unixtime|lat=${latitude.toString()}|lon=${longitude.toString()}"
     val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
     return digest.joinToString("") { byte -> "%02x".format(byte) }
+}
+
+internal fun weatherForecastRequestKey(latitude: Double, longitude: Double): String {
+    require(latitude.isFinite() && latitude in -90.0..90.0 && longitude.isFinite() && longitude in -180.0..180.0)
+    val canonical = "open-meteo:v1:forecast|hourly=temperature_2m,weather_code,precipitation_probability|daily=temperature_2m_max,temperature_2m_min,weather_code|hours=24|days=7|timezone=auto|timeformat=unixtime|temperature=celsius|lat=${latitude.toString()}|lon=${longitude.toString()}"
+    return MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
 }
 
 internal fun decodeSharedWeatherCache(raw: String?): SharedWeatherCacheRead {
@@ -86,14 +98,18 @@ internal fun isValidSharedWeatherCache(envelope: SharedWeatherCacheEnvelope): Bo
                 (record.temperatureCelsius != null && (!record.temperatureCelsius.isFinite() || record.temperatureCelsius !in -100.0..100.0)) ||
                 (record.code != null && record.code !in 0..99) ||
                 (record.code == null) != (record.temperatureCelsius == null) ||
+                (record.forecast != null && (!isValidWeatherForecast(record.forecast) ||
+                    record.fetchedAtMillis != record.forecast.fetchedAtMillis)) ||
                 (record.lastError != null && safeStoredWeatherError(record.lastError) != record.lastError)
         }) return false
     return envelope.bindings.all { binding ->
         (binding.appWidgetId == null || binding.appWidgetId > 0) &&
             (binding.incarnation == null || binding.incarnation.length in 8..64) &&
             binding.configRevision >= 0L && (binding.requestKey == null || isOpaqueWeatherKey(binding.requestKey)) &&
+            (binding.forecastRequestKey == null || isOpaqueWeatherKey(binding.forecastRequestKey)) &&
             (binding.locationLabel == null || binding.locationLabel.length <= 256 && binding.locationLabel.none(Char::isISOControl)) &&
             (binding.unresolvedError == null || safeStoredWeatherError(binding.unresolvedError) == binding.unresolvedError) &&
+            (binding.forecastError == null || safeStoredWeatherError(binding.forecastError) == binding.forecastError) &&
             (binding.refreshGeneration == null || binding.refreshGeneration >= 0L)
     }
 }
@@ -113,6 +129,7 @@ internal fun projectSharedWeather(
             } else it.configRevision == revision
     } ?: return null
     val result = binding.requestKey?.let { key -> envelope.results.firstOrNull { it.requestKey == key } }
+    val forecastResult = binding.forecastRequestKey?.let { key -> envelope.results.firstOrNull { it.requestKey == key } }
     val fresh = result != null && result.fetchedAtMillis > 0L && result.fetchedAtMillis <= nowMillis &&
         nowMillis - result.fetchedAtMillis <= SHARED_WEATHER_TTL_MILLIS
     return ProjectedWeather(
@@ -124,23 +141,32 @@ internal fun projectSharedWeather(
         refreshing = binding.refreshing || result?.refreshing == true,
         retryPending = binding.retryPending || result?.retryPending == true,
         lastError = binding.unresolvedError ?: result?.lastError,
+        forecast = forecastResult?.forecast?.takeIf { it.fetchedAtMillis > 0L && it.fetchedAtMillis <= nowMillis &&
+            nowMillis - it.fetchedAtMillis <= SHARED_FORECAST_TTL_MILLIS },
+        forecastError = binding.forecastError ?: forecastResult?.lastError,
     )
 }
 
 internal fun boundSharedWeatherCache(envelope: SharedWeatherCacheEnvelope): SharedWeatherCacheEnvelope {
     val bindings = envelope.bindings.distinctBy { Triple(it.appWidgetId, it.incarnation, it.configRevision) }
         .takeLast(MAX_SHARED_WEATHER_BINDINGS)
-    val referenced = bindings.mapNotNullTo(mutableSetOf()) { it.requestKey }
-    val results = envelope.results.distinctBy { it.requestKey }
+    val referenced = bindings.flatMapTo(mutableSetOf()) { listOfNotNull(it.requestKey, it.forecastRequestKey) }
+    var results = envelope.results.distinctBy { it.requestKey }
         .sortedWith(compareByDescending<SharedWeatherResultRecord> { it.requestKey in referenced }.thenByDescending { it.fetchedAtMillis })
         .take(MAX_SHARED_WEATHER_RESULTS)
-    return SharedWeatherCacheEnvelope(results = results, bindings = bindings)
+    var candidate = SharedWeatherCacheEnvelope(results = results, bindings = bindings)
+    while (results.isNotEmpty() && encodeSharedWeatherCache(candidate) == null) {
+        results = results.dropLast(1)
+        candidate = SharedWeatherCacheEnvelope(results = results, bindings = bindings)
+    }
+    return candidate
 }
 
 private fun isOpaqueWeatherKey(value: String): Boolean = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 private val weatherCacheJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 internal const val SHARED_WEATHER_CACHE_SCHEMA = 1
-internal const val MAX_SHARED_WEATHER_RESULTS = 65
+internal const val MAX_SHARED_WEATHER_RESULTS = 130
 internal const val MAX_SHARED_WEATHER_BINDINGS = 65
-internal const val MAX_SHARED_WEATHER_CACHE_BYTES = 128 * 1024
+internal const val MAX_SHARED_WEATHER_CACHE_BYTES = 512 * 1024
 internal const val SHARED_WEATHER_TTL_MILLIS = 2 * 60 * 60 * 1_000L
+internal const val SHARED_FORECAST_TTL_MILLIS = 3 * 60 * 60 * 1_000L

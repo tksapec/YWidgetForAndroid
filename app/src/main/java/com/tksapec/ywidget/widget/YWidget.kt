@@ -26,6 +26,7 @@ import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.ActionCallback
 import androidx.glance.appwidget.action.actionRunCallback
+import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.lazy.LazyColumn
 import androidx.glance.appwidget.lazy.items
@@ -258,7 +259,10 @@ private fun WeatherText(settings: WidgetSettings, now: Long) {
     val display = weatherDisplay(settings, now) ?: return
     Text(
         text = display.text,
-        modifier = GlanceModifier.padding(end = 8.dp),
+        modifier = GlanceModifier.padding(end = 8.dp).clickable(actionStartActivity(
+            intent = Intent(LocalContext.current, com.tksapec.ywidget.MainActivity::class.java),
+            parameters = actionParametersOf(),
+        )),
         style = TextStyle(
             color = ColorProvider(if (display.isWarning) Color(0xFFFFC268) else Color(0xFFE4E4E4)),
             fontSize = display.fontSizeSp.sp,
