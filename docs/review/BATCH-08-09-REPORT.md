@@ -33,6 +33,6 @@
 
 ## 登録・モデル
 
-作業開始時のGitHub `renewal/develop` HEADは作業基準と一致（compare結果 identical / ahead 0）。登録は最終検証と文書整合を確認してから、基準SHAをexpected SHAにした非force更新で実行する。更新後にremote HEAD、親SHA、tree/差分、workflow run履歴を確認し、PRを作らずChatGPTレビュー待ちにする。
+作業開始時のGitHub `renewal/develop` HEADは作業基準と一致（compare結果 identical / ahead 0）。検証済み21ファイルをcommit `a6b161f55dec8e0cc08983255e258123c4b83ca0`（parent `713a4a60512c495d6a072eecb8ff47532df249b8`）として作成し、expected SHA付き・force=falseで更新した。直後のremote HEADは同commit、compareはahead 1/behind 0、差分一覧は21対象ファイル。push/workflow_dispatch run履歴は空。`.github/workflows`は基準treeに存在せず、今回も追加していない。PRは作成していない。ChatGPTレビュー待ち。
 
 実行環境からメインモデル名・推論強度・token消費は取得できず、GPT-6 Lunaの実使用を断定できない。上限超過モデル呼出しは行っていない。サブエージェントを新規生成せず、既存レビュー担当を独立レビューに再利用したが、そのモデル名・推論強度は確認できない。
