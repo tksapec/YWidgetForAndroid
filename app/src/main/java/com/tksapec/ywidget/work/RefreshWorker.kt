@@ -162,7 +162,8 @@ class RefreshWorker(
         val requestPlan = baseRequestPlan.copy(
             news = sharedCategories.isNotEmpty() || manualRequests.any { it.categoryNames.isNotEmpty() },
             newsCategories = sharedCategories,
-            weather = baseRequestPlan.weather || manualRequests.any { it.weather } || scopedWeatherDue,
+            weather = (!refreshDueOnly && baseRequestPlan.weather) ||
+                manualRequests.any { it.weather } || scopedWeatherDue,
         )
         if (!requestPlan.hasRequests) {
             preferences.acknowledgeManualRefreshRequests(manualRequestIds - scheduledRainRequestIds, expectedGeneration)
@@ -895,13 +896,12 @@ class RefreshWorker(
                 retryAttempt = false,
                 interruptedLegacyRefresh = settings.newsRefreshing,
             ).isNotEmpty()
-            val weatherDue = settings.isWeatherRefreshDue(nowMillis, scheduledTick)
             val widgetIds = AppWidgetManager.getInstance(context)
                 .getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java))
             val scopedWeatherDue = widgetIds.any { id ->
                 preferences.currentSettingsForWidget(id).isWeatherRefreshDue(nowMillis, scheduledTick)
             }
-            return newsDue || weatherDue || scopedWeatherDue
+            return newsDue || scopedWeatherDue
         }
 
         suspend fun schedulePeriodicFromSettings(context: Context) {
@@ -1170,7 +1170,9 @@ internal suspend fun executeWeatherRefresh(
             }
             val key = weatherRequestKey(target.latitude, target.longitude)
             val previous = projectSharedWeather(cacheRead.envelope, requirement.appWidgetId, requirement.incarnation, requirement.revision, now)
-            val fetchedAt = oldResults[key]?.fetchedAtMillis ?: previous?.updatedAtMillis ?: 0L
+            val fetchedAt = oldResults[key]?.lastAttemptAtMillis?.takeIf { it > 0L }
+                ?: oldResults[key]?.fetchedAtMillis ?: previous?.lastAttemptAtMillis?.takeIf { it > 0L }
+                ?: previous?.updatedAtMillis ?: 0L
             resolved += ResolvedWeatherRequirement(requirement, key, target, fetchedAt)
         } catch (error: CancellationException) {
             throw error
@@ -1188,6 +1190,7 @@ internal suspend fun executeWeatherRefresh(
                 locationLabel = null,
                 unresolvedError = userFacingWeatherErrorMessage(error),
                 retryPending = shouldRetry,
+                lastAttemptAtMillis = now,
             )
         }
     }
@@ -1202,7 +1205,7 @@ internal suspend fun executeWeatherRefresh(
                 item.requirement.settings.updateIntervalMinutes,
                 item.requirement.settings.economyModeEnabled,
             ),
-            lastFetchedAtMillis = item.lastFetchedAtMillis,
+            lastAttemptAtMillis = item.lastAttemptAtMillis,
             force = item.requirement.force && shouldForceWeatherDemand(runAttemptCount, oldResults[item.requestKey]),
         )
     }
@@ -1217,7 +1220,11 @@ internal suspend fun executeWeatherRefresh(
                 throw SecurityException(LOCATION_PERMISSION_DENIED_MESSAGE)
             }
             val old = oldResults[key] ?: SharedWeatherResultRecord(key)
-            val marked = old.copy(refreshing = true, refreshGeneration = expectedGeneration)
+            val marked = old.copy(
+                refreshing = true,
+                refreshGeneration = expectedGeneration,
+                lastAttemptAtMillis = now,
+            )
             val markedBindings = group.map { item ->
                 SharedWeatherBinding(
                     appWidgetId = item.requirement.appWidgetId,
@@ -1226,6 +1233,7 @@ internal suspend fun executeWeatherRefresh(
                     requestKey = key,
                     locationLabel = item.target.label,
                     effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
+                    lastAttemptAtMillis = now,
                     refreshing = true,
                     refreshGeneration = expectedGeneration,
                 )
@@ -1251,13 +1259,15 @@ internal suspend fun executeWeatherRefresh(
         val owners = outcome.owners.mapNotNull(ownerByToken::get)
         if (outcome.value != null) {
             val weather = outcome.value
+            val completedAt = fetchCompletedAtMillis()
             completedOwnerTokens += outcome.owners
             updatedResults[outcome.requestKey] = SharedWeatherResultRecord(
                 requestKey = outcome.requestKey,
                 code = weather.code,
                 temperatureCelsius = weather.temperatureCelsius,
                 validAtMillis = weather.validAtMillis,
-                fetchedAtMillis = fetchCompletedAtMillis(),
+                fetchedAtMillis = completedAt,
+                lastAttemptAtMillis = completedAt,
             )
             owners.forEach { item ->
                 updatedBindings += SharedWeatherBinding(
@@ -1267,11 +1277,13 @@ internal suspend fun executeWeatherRefresh(
                     requestKey = item.requestKey,
                     locationLabel = item.target.label,
                     effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
+                    lastAttemptAtMillis = completedAt,
                 )
             }
             successful++
         } else {
             val error = outcome.failure ?: IllegalStateException("Weather request did not complete")
+            val failedAt = fetchCompletedAtMillis()
             val transient = isTransientFailure(error)
             val shouldRetry = transient && shouldRetryTransientFailure(true, runAttemptCount)
             retry = retry || transient
@@ -1282,6 +1294,7 @@ internal suspend fun executeWeatherRefresh(
                 retryPending = shouldRetry,
                 refreshing = false,
                 refreshGeneration = null,
+                lastAttemptAtMillis = failedAt,
             )
             owners.forEach { item ->
                 updatedBindings += SharedWeatherBinding(
@@ -1292,6 +1305,7 @@ internal suspend fun executeWeatherRefresh(
                     locationLabel = item.target.label,
                     effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
                     retryPending = shouldRetry,
+                    lastAttemptAtMillis = failedAt,
                 )
             }
             failed++
@@ -1312,6 +1326,8 @@ internal suspend fun executeWeatherRefresh(
             locationLabel = item.target.label,
             effectiveSettingsFingerprint = item.requirement.bindingFingerprint,
             retryPending = previousBinding?.retryPending ?: false,
+            lastAttemptAtMillis = oldResults[item.requestKey]?.lastAttemptAtMillis
+                ?.takeIf { it > 0L } ?: previousBinding?.lastAttemptAtMillis ?: 0L,
         )
     }
 
@@ -1423,7 +1439,7 @@ private data class ResolvedWeatherRequirement(
     val requirement: WeatherOwnerRequirement,
     val requestKey: String,
     val target: WeatherTarget,
-    val lastFetchedAtMillis: Long,
+    val lastAttemptAtMillis: Long,
 )
 
 internal data class WeatherRefreshSummary(

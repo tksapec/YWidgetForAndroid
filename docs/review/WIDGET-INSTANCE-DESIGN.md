@@ -1,6 +1,8 @@
 # Widget Instance Settings Design
 
-Status: design only. Batch 04 does not add per-widget behavior or change the current shared settings contract.
+Historical design document. Individual widget settings and shared caches were implemented in subsequent Batch 07 work; see `BATCH-07A-REPORT.md`, `BATCH-07B-REPORT.md`, and `BATCH-07C-REPORT.md` for implementation and integration history. The design details below describe the original proposal and are not a statement that the feature remains unimplemented.
+
+Status: historical proposal (Batch 04); later batches implemented per-widget behavior and changed the shared settings contract.
 
 ## Goal
 

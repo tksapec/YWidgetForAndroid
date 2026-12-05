@@ -31,6 +31,8 @@ buildTypes {
 
 ## 2. ソースを最新化
 
+この節の `main` は旧 v1.2 配布手順専用です。renewal/develop のレビュー済み成果物を検証・引き継ぐ場合は `docs/review/FINAL-LOCAL-HANDOFF.md` に記載された完全なコミットSHAを使用し、この節の `main` を取得しないでください。
+
 ```powershell
 git pull --ff-only origin main
 ```

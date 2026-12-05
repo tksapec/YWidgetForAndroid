@@ -76,7 +76,7 @@ core_sources=(
   -classpath "$classpath" -d "$temp/core-classes" "${core_sources[@]}"
 
 mapfile -d '' app_sources < <(find app/src/main/java -type f -name '*.kt' \
-  ! -path '*/data/Models.kt' ! -path '*/data/WeatherForecast.kt' ! -path '*/data/RainAlert.kt' ! -path '*/data/RefreshPolicy.kt' \
+  ! -path '*/data/Models.kt' ! -path '*/data/NewsManagement.kt' ! -path '*/data/WeatherForecast.kt' ! -path '*/data/RainAlert.kt' ! -path '*/data/RefreshPolicy.kt' \
   ! -path '*/data/PersistedSettingsSafety.kt' ! -path '*/network/HttpTransport.kt' \
   ! -path '*/network/JsonComplexity.kt' ! -path '*/network/RssClient.kt' \
   ! -path '*/network/WeatherClient.kt' ! -path '*/network/YahooRainClient.kt' \

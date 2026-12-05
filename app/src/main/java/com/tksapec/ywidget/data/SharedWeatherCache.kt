@@ -13,6 +13,7 @@ data class SharedWeatherResultRecord(
     val temperatureCelsius: Double? = null,
     val validAtMillis: Long = 0L,
     val fetchedAtMillis: Long = 0L,
+    val lastAttemptAtMillis: Long = 0L,
     val lastError: String? = null,
     val retryPending: Boolean = false,
     val refreshing: Boolean = false,
@@ -36,6 +37,7 @@ data class SharedWeatherBinding(
     val refreshGeneration: Long? = null,
     val forecastRequestKey: String? = null,
     val forecastError: String? = null,
+    val lastAttemptAtMillis: Long = 0L,
 )
 
 @Serializable
@@ -53,6 +55,7 @@ data class ProjectedWeather(
     val weatherCode: Int?,
     val temperatureCelsius: Double?,
     val updatedAtMillis: Long,
+    val lastAttemptAtMillis: Long = 0L,
     val refreshing: Boolean,
     val retryPending: Boolean,
     val lastError: String?,
@@ -98,6 +101,7 @@ internal fun isValidSharedWeatherCache(envelope: SharedWeatherCacheEnvelope): Bo
         envelope.bindings.map { Triple(it.appWidgetId, it.incarnation, it.configRevision) }.distinct().size != envelope.bindings.size) return false
     if (envelope.results.any { record ->
             !isOpaqueWeatherKey(record.requestKey) || record.validAtMillis < 0L || record.fetchedAtMillis < 0L ||
+                record.lastAttemptAtMillis < 0L ||
                 record.refreshGeneration?.let { it < 0L } == true ||
                 (record.temperatureCelsius != null && (!record.temperatureCelsius.isFinite() || record.temperatureCelsius !in -100.0..100.0)) ||
                 (record.code != null && record.code !in 0..99) ||
@@ -114,6 +118,7 @@ internal fun isValidSharedWeatherCache(envelope: SharedWeatherCacheEnvelope): Bo
             (binding.locationLabel == null || binding.locationLabel.length <= 256 && binding.locationLabel.none(Char::isISOControl)) &&
             (binding.unresolvedError == null || safeStoredWeatherError(binding.unresolvedError) == binding.unresolvedError) &&
             (binding.forecastError == null || safeStoredWeatherError(binding.forecastError) == binding.forecastError) &&
+            binding.lastAttemptAtMillis >= 0L &&
             (binding.refreshGeneration == null || binding.refreshGeneration >= 0L)
     }
 }
@@ -142,6 +147,9 @@ internal fun projectSharedWeather(
         weatherCode = result?.code.takeIf { fresh },
         temperatureCelsius = result?.temperatureCelsius.takeIf { fresh },
         updatedAtMillis = result?.fetchedAtMillis?.takeIf { fresh } ?: 0L,
+        lastAttemptAtMillis = result?.lastAttemptAtMillis?.takeIf { it > 0L }
+            ?: result?.fetchedAtMillis?.takeIf { it > 0L }
+            ?: binding.lastAttemptAtMillis.takeIf { it > 0L } ?: 0L,
         refreshing = binding.refreshing || result?.refreshing == true,
         retryPending = binding.retryPending || result?.retryPending == true,
         lastError = binding.unresolvedError ?: result?.lastError,

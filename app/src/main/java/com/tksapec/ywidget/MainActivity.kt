@@ -70,11 +70,12 @@ import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
 import com.tksapec.ywidget.data.SettingsBackupDocument
-import com.tksapec.ywidget.data.SettingsBackupExpectedScope
-import com.tksapec.ywidget.data.SettingsBackupProfile
+import com.tksapec.ywidget.data.SettingsBackupPreviewSnapshot
 import com.tksapec.ywidget.data.decodeSettingsBackup
+import com.tksapec.ywidget.data.readSettingsBackupBytes
 import com.tksapec.ywidget.data.effectiveUpdateIntervalMinutes
 import com.tksapec.ywidget.data.settingsBackupChangeSummary
+import com.tksapec.ywidget.data.settingsBackupInheritanceSummary
 import com.tksapec.ywidget.data.isAllowedExternalUrl
 import com.tksapec.ywidget.data.isValidNewsKeywordList
 import com.tksapec.ywidget.data.managedNewsPage
@@ -98,8 +99,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
-import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val EXTRA_WIDGET_ID = "com.tksapec.ywidget.EXTRA_WIDGET_ID"
 private const val EXTRA_WIDGET_INCARNATION = "com.tksapec.ywidget.EXTRA_WIDGET_INCARNATION"
@@ -464,6 +465,7 @@ class MainActivity : ComponentActivity() {
                                         saveInstanceConfig(targetWidgetId, state.settings) {
                                             it.copy(weatherLocationModeOverride = WeatherLocationMode.Fixed, fixedLocationQueryOverride = query.trim())
                                         }
+                                        settingsSaved = true
                                         RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
                                         RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
                                         RainAlertWorker.scheduleFromSettings(this@MainActivity)
@@ -471,8 +473,9 @@ class MainActivity : ComponentActivity() {
                                     } else if (!preferences.updateFixedLocationSettings(query)) {
                                         report(FixedLocationSaveResult(saved = false, scheduled = false, rendered = false, message = "固定地域を入力してください"))
                                         return@launch
+                                    } else {
+                                        settingsSaved = true
                                     }
-                                    settingsSaved = true
                                     val refreshOutcome = if (targetWidgetId > 0) {
                                         ImmediateRefreshOutcome(REFRESH_ENQUEUED_MESSAGE, true, safeUpdateAll(this@MainActivity))
                                     } else enqueueImmediateRefreshDetailed()
@@ -492,7 +495,12 @@ class MainActivity : ComponentActivity() {
                                     ))
                                     throw error
                                 } catch (_: Exception) {
-                                    report(FixedLocationSaveResult(saved = false, scheduled = false, rendered = false, message = "固定地域を保存できませんでした"))
+                                    report(FixedLocationSaveResult(
+                                        saved = settingsSaved,
+                                        scheduled = false,
+                                        rendered = false,
+                                        message = if (settingsSaved) "固定地域は保存しましたが、更新予約に失敗しました" else "固定地域を保存できませんでした",
+                                    ))
                                 }
                             }
                         },
@@ -739,6 +747,7 @@ private fun SettingsScreen(
                         includeKeywords = include,
                         excludeKeywords = exclude,
                         useCommon = useCommon,
+                        activeWidgetIds = widgetIds.toSet(),
                     )
                 }
             } catch (error: CancellationException) {
@@ -786,9 +795,10 @@ private fun SettingsScreen(
         }
     }
     var backupPreview by remember { mutableStateOf<SettingsBackupDocument?>(null) }
-    var backupBaselineProfile by remember { mutableStateOf<SettingsBackupProfile?>(null) }
-    var backupWidgetBaselines by remember { mutableStateOf<Map<Int, Pair<SettingsBackupExpectedScope, SettingsBackupProfile>>>(emptyMap()) }
+    var backupSnapshot by remember { mutableStateOf<SettingsBackupPreviewSnapshot?>(null) }
     var backupProfileAssignments by remember { mutableStateOf<Map<Int, Int>>(emptyMap()) }
+    var backupApplying by remember { mutableStateOf(false) }
+    val backupApplyGuard = remember { AtomicBoolean(false) }
     val exportBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) uiScope.launch {
             try {
@@ -812,26 +822,15 @@ private fun SettingsScreen(
             try {
                 val bytes = withContext(Dispatchers.IO) {
                     context.contentResolver.openInputStream(uri)?.use { input ->
-                        val output = ByteArrayOutputStream()
-                        val buffer = ByteArray(8 * 1024)
-                        var total = 0
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            total += count
-                            require(total <= com.tksapec.ywidget.data.MAX_SETTINGS_BACKUP_BYTES) { "バックアップが上限を超えています" }
-                            output.write(buffer, 0, count)
-                        }
-                        output.toByteArray()
+                        readSettingsBackupBytes(input) ?: error("バックアップが上限を超えているか読み取れません")
                     } ?: error("選択したファイルを読み取れませんでした")
                 }
-                val decoded = decodeSettingsBackup(String(bytes, StandardCharsets.UTF_8))
+                val decoded = decodeSettingsBackup(bytes)
                     ?: error("形式または設定値を確認してください")
                 val prefs = WidgetPreferences(context)
-                backupBaselineProfile = prefs.currentSettingsBackupProfile()
                 val currentLiveIds = AppWidgetManager.getInstance(context)
-                    .getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java)).filter { it > 0 }
-                backupWidgetBaselines = currentLiveIds.associateWith { prefs.currentWidgetBackupSnapshot(it) }
+                    .getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java)).filter { it > 0 }.toSet()
+                backupSnapshot = prefs.currentSettingsBackupPreviewSnapshot(currentLiveIds)
                 backupProfileAssignments = emptyMap()
                 backupPreview = decoded
             } catch (error: CancellationException) {
@@ -919,9 +918,12 @@ private fun SettingsScreen(
                 title = { Text("設定を復元しますか？") },
                 text = {
                     Column(modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("共通設定を復元します。個別profile ${backup.personalProfiles.size}件は、割当てたWidgetだけに適用します。未割当profileは無視します。保存記事・履歴・座標は変更しません。地域検索語などの内容を確認してから続けてください。")
+                        Text("共通設定を復元します。個別profile ${backup.personalProfiles.size}件は、割当てたWidgetだけに適用し、保存済みで無効化中の個別設定も復元時は有効になります。未割当profileは無視します。保存記事・履歴・座標は変更しません。地域検索語などの内容を確認してから続けてください。")
+                        if (backup.schemaVersion == 1) {
+                            Text("この旧形式には共通設定を継承していたかの情報がありません。記録された実効値を個別設定として復元します。失われた継承情報は推測しません。")
+                        }
                         Text("共通: ${backup.common.selectedCategories.joinToString()} · ${backup.common.displayStyle} · ${backup.common.displayCount}件 · ${backup.common.updateIntervalMinutes}分 · ${backup.common.weatherLocationMode} · 節約 ${if (backup.common.economyModeEnabled) "ON" else "OFF"}")
-                        val commonChanges = backupBaselineProfile?.let { settingsBackupChangeSummary(it, backup.common) }.orEmpty()
+                        val commonChanges = backupSnapshot?.common?.profile?.let { settingsBackupChangeSummary(it, backup.common) }.orEmpty()
                         Text(if (commonChanges.isEmpty()) "共通設定の差分: 変更なし" else "共通設定の差分:\n${commonChanges.joinToString("\n")}")
                         backup.personalProfiles.indices.forEach { profileIndex ->
                             var expanded by remember(profileIndex) { mutableStateOf(false) }
@@ -935,7 +937,7 @@ private fun SettingsScreen(
                                         backupProfileAssignments = backupProfileAssignments - profileIndex
                                         expanded = false
                                     })
-                                    backupWidgetBaselines.keys.sorted().forEach { id ->
+                                    backupSnapshot?.widgets?.keys.orEmpty().sorted().forEach { id ->
                                         DropdownMenuItem(text = { Text("Widget #$id") }, onClick = {
                                             backupProfileAssignments = backupProfileAssignments.filterValues { it != id } + (profileIndex to id)
                                             expanded = false
@@ -945,8 +947,12 @@ private fun SettingsScreen(
                             }
                             val profile = backup.personalProfiles[profileIndex]
                             Text("内容: ${profile.selectedCategories.joinToString()} · ${profile.displayStyle} · ${profile.displayCount}件 · ${profile.updateIntervalMinutes}分 · ${profile.weatherLocationMode} ${profile.fixedLocationQuery}", style = MaterialTheme.typography.bodySmall)
+                            if (profile.overrides != null) {
+                                val inherited = settingsBackupInheritanceSummary(profile)
+                                Text(if (inherited.isEmpty()) "個別profile: 全て明示設定" else "共通設定を継承: ${inherited.joinToString()}", style = MaterialTheme.typography.bodySmall)
+                            }
                             currentTarget?.let { id ->
-                                val changes = backupWidgetBaselines[id]?.second?.let { settingsBackupChangeSummary(it, profile) }.orEmpty()
+                                val changes = backupSnapshot?.widgets?.get(id)?.profile?.let { settingsBackupChangeSummary(it, profile) }.orEmpty()
                                 Text(if (changes.isEmpty()) "割当Widget差分: 変更なし" else "割当Widget差分:\n${changes.joinToString("\n")}", style = MaterialTheme.typography.bodySmall)
                             }
                         }
@@ -954,24 +960,32 @@ private fun SettingsScreen(
                 },
                 confirmButton = {
                     Button(onClick = {
+                        if (!backupApplyGuard.compareAndSet(false, true)) return@Button
                         val assignments = backupProfileAssignments.entries.associate { (profile, id) -> id to profile }
-                        val liveIds = AppWidgetManager.getInstance(context)
-                            .getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java)).toSet()
-                        val expectedCommon = backupBaselineProfile
+                        val selectedBackup = backup
+                        val previewSnapshot = backupSnapshot
+                        val previewLiveIds = previewSnapshot?.liveWidgetIds.orEmpty()
+                        val expectedCommon = previewSnapshot?.common
+                        val expected = assignments.keys.mapNotNull { id ->
+                            previewSnapshot?.widgets?.get(id)?.scope?.let { id to it }
+                        }.toMap()
                         backupPreview = null
+                        backupApplying = true
                         uiScope.launch {
-                            val prefs = WidgetPreferences(context)
-                            val expected = assignments.keys.mapNotNull { id ->
-                                backupWidgetBaselines[id]?.first?.let { id to it }
-                            }.toMap()
-                            val ok = try {
-                                expectedCommon != null && prefs.applySettingsBackup(backup, assignments, expected, liveIds, expectedCommon)
-                            } catch (error: CancellationException) {
-                                throw error
-                            } catch (_: Exception) {
-                                false
-                            }
-                            if (ok) {
+                            try {
+                                val liveIds = AppWidgetManager.getInstance(context)
+                                    .getAppWidgetIds(ComponentName(context, YWidgetReceiver::class.java)).filter { it > 0 }.toSet()
+                                val prefs = WidgetPreferences(context)
+                                val ok = try {
+                                    expectedCommon != null && liveIds == previewLiveIds &&
+                                        assignments.keys == expected.keys &&
+                                        prefs.applySettingsBackup(selectedBackup, assignments, expected, liveIds, expectedCommon)
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    false
+                                }
+                                if (ok) {
                                 val schedulesRestored = try {
                                     RefreshWorker.schedulePeriodicFromSettings(context)
                                     RainAlertWorker.scheduleFromSettings(context)
@@ -994,9 +1008,13 @@ private fun SettingsScreen(
                                     !widgetsRendered -> "設定と更新予約を復元しましたが、ウィジェット描画に失敗しました"
                                     else -> "設定・更新予約を復元し、ウィジェットを再描画しました"
                                 }
-                            } else operationMessage = "対象設定が更新中、またはファイルを適用できませんでした。変更は適用していません"
+                                } else operationMessage = "対象Widgetまたは設定がプレビュー後に変更されたか、ファイルを適用できませんでした。変更は適用していません"
+                            } finally {
+                                backupApplyGuard.set(false)
+                                backupApplying = false
+                            }
                         }
-                    }) { Text("この内容で復元") }
+                    }, enabled = !backupApplying) { Text(if (backupApplying) "復元しています…" else "この内容で復元") }
                 },
                 dismissButton = { OutlinedButton(onClick = { backupPreview = null }) { Text("キャンセル") } },
             )
@@ -1246,7 +1264,11 @@ private fun SettingsScreen(
         }
 
         if (forecastDetailsVisible) {
-            ForecastDetailsDialog(settings = settings, onDismiss = { forecastDetailsVisible = false })
+            ForecastDetailsDialog(
+                settings = settings,
+                onDismiss = { forecastDetailsVisible = false },
+                onOpenFailure = { operationMessage = it },
+            )
         }
         if (rainDetailsVisible) {
             RainTimelineDetailsDialog(settings = settings, onDismiss = { rainDetailsVisible = false })
@@ -1453,7 +1475,7 @@ private fun SettingsScreen(
 }
 
 @Composable
-private fun ForecastDetailsDialog(settings: WidgetSettings, onDismiss: () -> Unit) {
+private fun ForecastDetailsDialog(settings: WidgetSettings, onDismiss: () -> Unit, onOpenFailure: (String) -> Unit) {
     val context = LocalContext.current
     val forecast = settings.weatherForecast
     val timeZone = remember(forecast?.timezone) { TimeZone.getTimeZone(forecast?.timezone ?: "UTC") }
@@ -1475,6 +1497,8 @@ private fun ForecastDetailsDialog(settings: WidgetSettings, onDismiss: () -> Uni
                     Text(settings.weatherForecastError ?: "予報を読み込んでいます。次の天気更新後に表示します。")
                 } else {
                     Text("出典 Open-Meteo · 更新 ${hourFormat.format(Date(forecast.fetchedAtMillis))} · 気温 ℃ · 降水確率 %")
+                    Text("Open-Meteoの予報データを要約して表示しています。ライセンス条件に従い、出典と変更の有無を明示してください。",
+                        style = MaterialTheme.typography.bodySmall)
                     Text("時間別（最大24時間）", style = MaterialTheme.typography.titleMedium)
                     forecast.hourly.forEach { hour ->
                         Text("${hourFormat.format(Date(hour.validAtMillis))}  ${hour.weatherCode?.let { "${com.tksapec.ywidget.data.weatherIconForCode(it)} ${com.tksapec.ywidget.data.weatherDescriptionForCode(it)} (WMO $it)" } ?: "天気 —"}  " +
@@ -1492,7 +1516,11 @@ private fun ForecastDetailsDialog(settings: WidgetSettings, onDismiss: () -> Uni
                     Text("Weather code は WMO番号です。Open-Meteoの予報値であり、降雨開始・終了の雨量予測とは異なります。",
                         style = MaterialTheme.typography.bodySmall)
                     OutlinedButton(onClick = {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://open-meteo.com/en/license")))
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://open-meteo.com/en/license")))
+                        }.onFailure {
+                            onOpenFailure("ライセンス情報を開けませんでした")
+                        }
                     }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Open-Meteoの出典・ライセンス") }
                 }
                 Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("閉じる") }

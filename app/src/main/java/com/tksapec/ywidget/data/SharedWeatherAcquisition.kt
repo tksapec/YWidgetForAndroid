@@ -8,7 +8,7 @@ internal data class WeatherFetchDemand(
     val latitude: Double,
     val longitude: Double,
     val intervalMinutes: Long,
-    val lastFetchedAtMillis: Long,
+    val lastAttemptAtMillis: Long,
     val force: Boolean = false,
 )
 
@@ -37,11 +37,11 @@ internal class SharedWeatherAcquisitionCoordinator(
             owners
         }
         val due = groups.filterValues { owners -> owners.any { demand ->
-            demand.force || demand.lastFetchedAtMillis <= 0L || demand.lastFetchedAtMillis > nowMillis ||
-                nowMillis - demand.lastFetchedAtMillis >= demand.intervalMinutes.coerceAtLeast(1L)
+            demand.force || demand.lastAttemptAtMillis <= 0L || demand.lastAttemptAtMillis > nowMillis ||
+                nowMillis - demand.lastAttemptAtMillis >= demand.intervalMinutes.coerceAtLeast(1L)
                     .coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
         } }.entries.sortedWith(
-            compareBy<Map.Entry<String, List<WeatherFetchDemand>>> { entry -> entry.value.minOf { it.lastFetchedAtMillis } }
+            compareBy<Map.Entry<String, List<WeatherFetchDemand>>> { entry -> entry.value.minOf { it.lastAttemptAtMillis } }
                 .thenBy { it.key },
         ).take(maximumUniqueLocationsPerRun)
 

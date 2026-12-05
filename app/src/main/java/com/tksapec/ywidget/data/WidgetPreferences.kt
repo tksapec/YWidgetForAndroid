@@ -3,6 +3,7 @@ package com.tksapec.ywidget.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -223,6 +224,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             newsNewUrls = if (managementEnabled) management.records.filter { it.isNew && !it.isRead }.mapTo(mutableSetOf()) { it.url } else emptySet(),
             newsFilteredEmpty = managementEnabled && scopedNews.isNotEmpty() && managedNews.isEmpty(),
             weatherForecast = scopedWeather?.forecast,
+            weatherAttemptAtMillis = scopedWeather?.lastAttemptAtMillis ?: 0L,
             weatherForecastError = scopedWeather?.forecastError,
             weatherForecastAttemptAtMillis = scopedWeather?.forecastAttemptAtMillis ?: 0L,
             weatherForecastRetryPending = scopedWeather?.forecastRetryPending ?: false,
@@ -833,6 +835,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                     items = incoming?.takeIf { it.isNotEmpty() }?.map { it.copy(sourceCategoryName = name) }
                         ?: previous?.items.orEmpty(),
                     successAtMillis = if (incoming?.isNotEmpty() == true) update.updatedAtMillis else previous?.successAtMillis ?: 0L,
+                    lastAttemptAtMillis = update.updatedAtMillis,
                     lastError = if (incoming?.isNotEmpty() == true) null else NEWS_CATEGORY_ERROR_MESSAGE,
                     retryPending = update.retryPending,
                     unresolvedFailure = update.unresolvedFailure,
@@ -843,22 +846,28 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             val encoded = encodeNewsCategoryCache(envelope, json) ?: return@edit
             val configRead = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
             if (!configRead.writable) return@edit
-            val managementEnabled = if (activeWidgetIds == null) {
-                common.newsManagementEnabled || configRead.envelope.records.any {
-                    it.enabled && it.newsManagementEnabledOverride == true
+            val managementCategories = if (activeWidgetIds == null) {
+                buildSet {
+                    if (common.newsManagementEnabled) addAll(common.selectedCategories)
+                    configRead.envelope.records.filter { it.enabled && it.newsManagementEnabledOverride == true }
+                        .forEach { addAll(it.selectedCategories.mapNotNull(NewsCategory::fromName)) }
                 }
-            } else activeWidgetIds.isNotEmpty() && (
-                common.newsManagementEnabled || configRead.envelope.records.any {
-                    it.appWidgetId in activeWidgetIds && it.enabled && it.newsManagementEnabledOverride == true
-                })
-            if (managementEnabled) {
+            } else managedNewsCategoriesForLiveWidgets(
+                common.selectedCategories,
+                common.newsManagementEnabled,
+                configRead.envelope.records,
+                activeWidgetIds,
+            )
+            if (managementCategories.isNotEmpty()) {
                 val oldManagement = decodeNewsManagement(preferences[Keys.newsManagement], json)
                 if (!oldManagement.writable) {
                     preferences[Keys.newsManagementStorageError] = true
                 } else {
-                    val allArticles = envelope.records.flatMap { it.items }.distinctBy { it.url }
+                    val allArticles = envelope.records.filter { NewsCategory.fromName(it.categoryName) in managementCategories }
+                        .flatMap { it.items }.distinctBy { it.url }
                     val successfulArticles = updates.flatMap { update ->
-                        update.items?.takeIf { it.isNotEmpty() }?.let(::sanitizeNewsItems).orEmpty()
+                        update.items?.takeIf { it.isNotEmpty() && update.category in managementCategories }
+                            ?.let(::sanitizeNewsItems).orEmpty()
                     }.distinctBy { it.url }
                     val articlesToIngest = if (oldManagement.envelope.initialized) successfulArticles else allArticles
                     val nextManagement = ingestManagedNews(
@@ -912,27 +921,52 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         includeKeywords: String,
         excludeKeywords: String,
         useCommon: Boolean = false,
+        activeWidgetIds: Set<Int>? = null,
     ): Boolean {
         if (!isValidNewsKeywordList(includeKeywords) || !isValidNewsKeywordList(excludeKeywords)) return false
         var saved = false
         dataStore.edit { preferences ->
+            val common = decodeCommonSettings(preferences)
+            val configRead = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
+            if (!configRead.writable) return@edit
             val instanceRead = if (appWidgetId > 0) {
-                val read = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
+                val read = configRead
                 val current = read.envelope.records.firstOrNull { it.appWidgetId == appWidgetId && it.enabled }
-                if (!read.writable || current == null || current.incarnation != expectedIncarnation ||
+                if (current == null || current.incarnation != expectedIncarnation ||
                     current.revision != expectedRevision) return@edit
                 read
             } else null
-            val cacheRead = decodeNewsCategoryCache(preferences[Keys.newsCategoryCache], decodeCommonSettings(preferences).news, json)
+            val cacheRead = decodeNewsCategoryCache(preferences[Keys.newsCategoryCache], common.news, json)
             val managementRead = decodeNewsManagement(preferences[Keys.newsManagement], json)
             if (enabled && !cacheRead.writable) {
                 preferences[Keys.newsManagementStorageError] = true
                 return@edit
             }
+            val currentRecords = configRead.envelope.records
+            val prospectiveRecords = if (appWidgetId <= 0) currentRecords else currentRecords.map { record ->
+                if (record.appWidgetId != appWidgetId) record
+                else record.copy(newsManagementEnabledOverride = if (useCommon) null else enabled)
+            }
+            val prospectiveCommonEnabled = if (appWidgetId <= 0) enabled else common.newsManagementEnabled
+            val consumers = (activeWidgetIds ?: buildSet {
+                if (appWidgetId > 0) add(appWidgetId)
+                if (prospectiveCommonEnabled) addAll(currentRecords.filter { it.enabled }.map { it.appWidgetId })
+            }).toSet()
+            val categoriesToBaseline = if (activeWidgetIds == null && appWidgetId <= 0 && prospectiveCommonEnabled) {
+                common.selectedCategories + prospectiveRecords.filter { it.enabled && it.newsManagementEnabledOverride == true }
+                    .flatMap { it.selectedCategories.mapNotNull(NewsCategory::fromName) }
+            } else managedNewsCategoriesForLiveWidgets(
+                common.selectedCategories,
+                prospectiveCommonEnabled,
+                prospectiveRecords,
+                consumers,
+            )
             var management = managementRead.envelope
-            if (enabled && managementRead.writable && !management.initialized) {
-                val articles = cacheRead.envelope.records.flatMap { it.items }.distinctBy { it.url }
-                management = baselineManagedNews(articles, System.currentTimeMillis().coerceAtLeast(1L))
+            if (enabled && managementRead.writable && categoriesToBaseline.isNotEmpty()) {
+                val articles = cacheRead.envelope.records
+                    .filter { NewsCategory.fromName(it.categoryName) in categoriesToBaseline }
+                    .flatMap { it.items }.distinctBy { it.url }
+                management = ensureManagedNewsBaseline(management, articles, System.currentTimeMillis().coerceAtLeast(1L))
             }
             val stateEncoded = if (managementRead.writable) encodeNewsManagement(management, json) else null
             if (enabled && stateEncoded == null) {
@@ -941,10 +975,14 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             }
             if (!managementRead.writable || stateEncoded == null) preferences[Keys.newsManagementStorageError] = true
             if (appWidgetId <= 0) {
+                val commonBackupFieldsChanged = common.newsManagementEnabled != enabled ||
+                    common.newsUnreadOnly != unreadOnly || common.newsIncludeKeywords != includeKeywords ||
+                    common.newsExcludeKeywords != excludeKeywords
                 preferences[Keys.newsManagementEnabled] = enabled
                 preferences[Keys.newsUnreadOnly] = unreadOnly
                 preferences[Keys.newsIncludeKeywords] = includeKeywords
                 preferences[Keys.newsExcludeKeywords] = excludeKeywords
+                if (commonBackupFieldsChanged) incrementSettingsBackupRevision(preferences)
             } else {
                 val read = instanceRead ?: return@edit
                 val record = read.envelope.records.firstOrNull { it.appWidgetId == appWidgetId && it.enabled } ?: return@edit
@@ -999,23 +1037,8 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         if (!configRead.writable) return null
         val records = configRead.envelope.records.associateBy { it.appWidgetId }
         val profiles = liveWidgetIds.distinct().filter { it > 0 }.mapNotNull { id ->
-            val record = records[id]?.takeIf { it.enabled } ?: return@mapNotNull null
-            val config = record.toUserWidgetConfig()
-            toSettingsBackupProfile(common.copy(
-                selectedCategories = config.selectedCategories,
-                displayCount = config.displayCount,
-                displayStyle = config.displayStyle,
-                launcherAppSlots = config.launcherAppSlots,
-                updateIntervalMinutes = config.updateIntervalMinutesOverride ?: common.updateIntervalMinutes,
-                weatherLocationMode = config.weatherLocationModeOverride ?: common.weatherLocationMode,
-                fixedLocationQuery = config.fixedLocationQueryOverride ?: common.fixedLocationQuery,
-                weatherForecastEnabled = config.weatherForecastEnabledOverride ?: common.weatherForecastEnabled,
-                rainAlertEnabled = config.rainAlertEnabledOverride ?: common.rainAlertEnabled,
-                newsManagementEnabled = config.newsManagementEnabledOverride ?: common.newsManagementEnabled,
-                newsUnreadOnly = config.newsUnreadOnlyOverride ?: common.newsUnreadOnly,
-                newsIncludeKeywords = config.newsIncludeKeywordsOverride ?: common.newsIncludeKeywords,
-                newsExcludeKeywords = config.newsExcludeKeywordsOverride ?: common.newsExcludeKeywords,
-            ))
+            val record = records[id] ?: return@mapNotNull null
+            settingsBackupProfileForRecord(common, record)
         }
         return com.tksapec.ywidget.data.encodeSettingsBackup(
             SettingsBackupDocument(common = toSettingsBackupProfile(common), personalProfiles = profiles),
@@ -1031,15 +1054,36 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     }
 
     suspend fun currentWidgetBackupSnapshot(appWidgetId: Int): Pair<SettingsBackupExpectedScope, SettingsBackupProfile> {
+        val snapshot = currentSettingsBackupPreviewSnapshot(setOf(appWidgetId))
+        val widget = snapshot.widgets[appWidgetId]
+            ?: SettingsBackupWidgetSnapshot(SettingsBackupExpectedScope(null, 0L), snapshot.common.profile)
+        return widget.scope to widget.profile
+    }
+
+    suspend fun currentSettingsBackupPreviewSnapshot(liveWidgetIds: Set<Int>): SettingsBackupPreviewSnapshot {
         val stored = dataStore.data.first()
         val common = decodeCommonSettings(stored)
-        val record = decodeWidgetInstanceConfig(stored[Keys.widgetInstanceConfig], json).envelope.records
-            .firstOrNull { it.appWidgetId == appWidgetId }
-        val settings = currentSettingsForWidget(appWidgetId)
-        val profile = if (!settings.personalizationEnabled || record?.enabled != true) {
-            toSettingsBackupProfile(common)
-        } else toSettingsBackupProfile(settings)
-        return SettingsBackupExpectedScope(record?.incarnation, record?.revision ?: 0L) to profile
+        val configRead = decodeWidgetInstanceConfig(stored[Keys.widgetInstanceConfig], json)
+        if (!configRead.writable) error("Widget settings store is not writable")
+        val records = configRead.envelope.records.associateBy { it.appWidgetId }
+        val liveIds = liveWidgetIds.filter { it > 0 }.toSet()
+        val widgets = liveIds.associateWith { id ->
+            val record = records[id]
+            val profile = if (record?.enabled == true) settingsBackupProfileForRecord(common, record)
+                else toSettingsBackupProfile(common)
+            SettingsBackupWidgetSnapshot(
+                SettingsBackupExpectedScope(record?.incarnation, record?.revision ?: 0L),
+                profile,
+            )
+        }
+        return SettingsBackupPreviewSnapshot(
+            liveWidgetIds = liveIds,
+            common = SettingsBackupCommonSnapshot(
+                revision = stored[Keys.settingsBackupRevision] ?: 0L,
+                profile = toSettingsBackupProfile(common),
+            ),
+            widgets = widgets,
+        )
     }
 
     suspend fun applySettingsBackup(
@@ -1047,7 +1091,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         profileAssignments: Map<Int, Int>,
         expectedScopes: Map<Int, SettingsBackupExpectedScope>,
         liveWidgetIds: Set<Int>,
-        expectedCommonProfile: SettingsBackupProfile,
+        expectedCommon: SettingsBackupCommonSnapshot,
     ): Boolean {
         if (!validateSettingsBackup(backup) ||
             profileAssignments.size > backup.personalProfiles.size ||
@@ -1059,7 +1103,8 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             expectedScopes.keys != profileAssignments.keys) return false
         var applied = false
         dataStore.edit { preferences ->
-            if (toSettingsBackupProfile(decodeCommonSettings(preferences)) != expectedCommonProfile) return@edit
+            if ((preferences[Keys.settingsBackupRevision] ?: 0L) != expectedCommon.revision ||
+                toSettingsBackupProfile(decodeCommonSettings(preferences)) != expectedCommon.profile) return@edit
             val instanceRead = decodeWidgetInstanceConfig(preferences[Keys.widgetInstanceConfig], json)
             if (!instanceRead.writable) return@edit
             profileAssignments.forEach { (id, _) ->
@@ -1075,6 +1120,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             val updatedRecords = instanceRead.envelope.records.toMutableList()
             for ((id, profileIndex) in profileAssignments) {
                 val profile = backup.personalProfiles[profileIndex]
+                val overrides = profile.overrides ?: legacyExplicitOverrides(profile)
                 val original = originalById[id]
                 val updated = (original ?: WidgetInstanceConfigRecord(
                     appWidgetId = id,
@@ -1092,15 +1138,15 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                     displayCount = profile.displayCount,
                     displayStyle = profile.displayStyle,
                     launcherAppSlots = normalizeLauncherAppSlots(profile.launcherAppSlots),
-                    weatherLocationModeOverride = profile.weatherLocationMode,
-                    fixedLocationQueryOverride = profile.fixedLocationQuery.takeIf { profile.weatherLocationMode == WeatherLocationMode.Fixed.name },
-                    rainAlertEnabledOverride = profile.rainAlertEnabled,
-                    updateIntervalMinutesOverride = profile.updateIntervalMinutes,
-                    weatherForecastEnabledOverride = profile.weatherForecastEnabled,
-                    newsManagementEnabledOverride = profile.newsManagementEnabled,
-                    newsUnreadOnlyOverride = profile.newsUnreadOnly,
-                    newsIncludeKeywordsOverride = profile.newsIncludeKeywords,
-                    newsExcludeKeywordsOverride = profile.newsExcludeKeywords,
+                    weatherLocationModeOverride = overrides.weatherLocationMode,
+                    fixedLocationQueryOverride = overrides.fixedLocationQuery,
+                    rainAlertEnabledOverride = overrides.rainAlertEnabled,
+                    updateIntervalMinutesOverride = overrides.updateIntervalMinutes,
+                    weatherForecastEnabledOverride = overrides.weatherForecastEnabled,
+                    newsManagementEnabledOverride = overrides.newsManagementEnabled,
+                    newsUnreadOnlyOverride = overrides.newsUnreadOnly,
+                    newsIncludeKeywordsOverride = overrides.newsIncludeKeywords,
+                    newsExcludeKeywordsOverride = overrides.newsExcludeKeywords,
                 )
                 if (original == null) updatedRecords += updated else {
                     val index = updatedRecords.indexOfFirst { it.appWidgetId == id }
@@ -1119,15 +1165,16 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             var personalRainChanged = false
             for ((id, profileIndex) in profileAssignments) {
                 val profile = backup.personalProfiles[profileIndex]
+                val overrides = profile.overrides ?: legacyExplicitOverrides(profile)
                 val oldRecord = originalById[id]
                 personalWeatherChanged = personalWeatherChanged || oldRecord == null ||
-                    oldRecord.weatherLocationModeOverride != profile.weatherLocationMode ||
-                    oldRecord.fixedLocationQueryOverride != profile.fixedLocationQuery.takeIf { profile.weatherLocationMode == WeatherLocationMode.Fixed.name } ||
-                    oldRecord.weatherForecastEnabledOverride != profile.weatherForecastEnabled
+                    oldRecord.weatherLocationModeOverride != overrides.weatherLocationMode ||
+                    oldRecord.fixedLocationQueryOverride != overrides.fixedLocationQuery ||
+                    oldRecord.weatherForecastEnabledOverride != overrides.weatherForecastEnabled
                 personalRainChanged = personalRainChanged || oldRecord == null ||
-                    oldRecord.weatherLocationModeOverride != profile.weatherLocationMode ||
-                    oldRecord.fixedLocationQueryOverride != profile.fixedLocationQuery.takeIf { profile.weatherLocationMode == WeatherLocationMode.Fixed.name } ||
-                    oldRecord.rainAlertEnabledOverride != profile.rainAlertEnabled
+                    oldRecord.weatherLocationModeOverride != overrides.weatherLocationMode ||
+                    oldRecord.fixedLocationQueryOverride != overrides.fixedLocationQuery ||
+                    oldRecord.rainAlertEnabledOverride != overrides.rainAlertEnabled
             }
             val categories = common.selectedCategories.mapNotNull { name -> NewsCategory.entries.firstOrNull { it.name == name } }
             preferences[Keys.selectedCategories] = categories.joinToString(",") { it.name }
@@ -1147,10 +1194,6 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             preferences[Keys.economyModeEnabled] = common.economyModeEnabled
             preferences[Keys.launcherAppSlotsJson] = json.encodeToString(normalizeLauncherAppSlots(common.launcherAppSlots))
             preferences.remove(Keys.launcherAppsJson)
-            // Coordinates are deliberately excluded. A restored fixed query must be resolved again.
-            preferences.remove(Keys.fixedLatitude)
-            preferences.remove(Keys.fixedLongitude)
-            preferences.remove(Keys.locationLabel)
             preferences[Keys.widgetInstanceConfig] = encodedInstances
             if (previousMode != WeatherLocationMode.fromName(common.weatherLocationMode) ||
                 previousQuery != common.fixedLocationQuery) {
@@ -1172,6 +1215,34 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 invalidateRainAlertGeneration(preferences)
                 clearRainAlertCache(preferences)
             }
+            val postRestoreManagementEnabled = managedNewsCategoriesForLiveWidgets(
+                categories.toSet(),
+                common.newsManagementEnabled,
+                updatedRecords,
+                liveWidgetIds,
+            ).isNotEmpty()
+            if (postRestoreManagementEnabled) {
+                val cacheRead = decodeNewsCategoryCache(preferences[Keys.newsCategoryCache], decodeCommonSettings(preferences).news, json)
+                val managementRead = decodeNewsManagement(preferences[Keys.newsManagement], json)
+                if (!managementRead.writable) {
+                    preferences[Keys.newsManagementStorageError] = true
+                } else if (cacheRead.writable) {
+                    val optedCategories = managedNewsCategoriesForLiveWidgets(
+                        categories.toSet(), common.newsManagementEnabled, updatedRecords, liveWidgetIds,
+                    )
+                    val cachedArticles = cacheRead.envelope.records
+                        .filter { NewsCategory.fromName(it.categoryName) in optedCategories }
+                        .flatMap { it.items }.distinctBy { it.url }
+                    val seeded = ensureManagedNewsBaseline(
+                        managementRead.envelope,
+                        cachedArticles,
+                        System.currentTimeMillis().coerceAtLeast(1L),
+                    )
+                    encodeNewsManagement(seeded, json)?.let { preferences[Keys.newsManagement] = it }
+                        ?: run { preferences[Keys.newsManagementStorageError] = true }
+                }
+            }
+            incrementSettingsBackupRevision(preferences)
             applied = true
         }
         return applied
@@ -1192,6 +1263,52 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         newsIncludeKeywords = settings.newsIncludeKeywords,
         newsExcludeKeywords = settings.newsExcludeKeywords,
         economyModeEnabled = settings.economyModeEnabled,
+    )
+
+    private fun settingsBackupProfileForRecord(
+        common: WidgetSettings,
+        record: WidgetInstanceConfigRecord,
+    ): SettingsBackupProfile {
+        val overrides = SettingsBackupOverrides(
+            updateIntervalMinutes = record.updateIntervalMinutesOverride,
+            weatherLocationMode = record.weatherLocationModeOverride,
+            fixedLocationQuery = record.fixedLocationQueryOverride,
+            weatherForecastEnabled = record.weatherForecastEnabledOverride,
+            rainAlertEnabled = record.rainAlertEnabledOverride,
+            newsManagementEnabled = record.newsManagementEnabledOverride,
+            newsUnreadOnly = record.newsUnreadOnlyOverride,
+            newsIncludeKeywords = record.newsIncludeKeywordsOverride,
+            newsExcludeKeywords = record.newsExcludeKeywordsOverride,
+        )
+        return toSettingsBackupProfile(common).copy(
+            selectedCategories = orderedCategories(record.selectedCategories.mapNotNull(NewsCategory::fromName).toSet())
+                .map { it.name },
+            displayCount = record.displayCount,
+            displayStyle = DisplayStyle.fromName(record.displayStyle).name,
+            launcherAppSlots = normalizeLauncherAppSlots(record.launcherAppSlots),
+            updateIntervalMinutes = overrides.updateIntervalMinutes ?: common.updateIntervalMinutes,
+            weatherLocationMode = overrides.weatherLocationMode ?: common.weatherLocationMode.name,
+            fixedLocationQuery = overrides.fixedLocationQuery ?: common.fixedLocationQuery,
+            weatherForecastEnabled = overrides.weatherForecastEnabled ?: common.weatherForecastEnabled,
+            rainAlertEnabled = overrides.rainAlertEnabled ?: common.rainAlertEnabled,
+            newsManagementEnabled = overrides.newsManagementEnabled ?: common.newsManagementEnabled,
+            newsUnreadOnly = overrides.newsUnreadOnly ?: common.newsUnreadOnly,
+            newsIncludeKeywords = overrides.newsIncludeKeywords ?: common.newsIncludeKeywords,
+            newsExcludeKeywords = overrides.newsExcludeKeywords ?: common.newsExcludeKeywords,
+            overrides = overrides,
+        )
+    }
+
+    private fun legacyExplicitOverrides(profile: SettingsBackupProfile) = SettingsBackupOverrides(
+        updateIntervalMinutes = profile.updateIntervalMinutes,
+        weatherLocationMode = profile.weatherLocationMode,
+        fixedLocationQuery = profile.fixedLocationQuery,
+        weatherForecastEnabled = profile.weatherForecastEnabled,
+        rainAlertEnabled = profile.rainAlertEnabled,
+        newsManagementEnabled = profile.newsManagementEnabled,
+        newsUnreadOnly = profile.newsUnreadOnly,
+        newsIncludeKeywords = profile.newsIncludeKeywords,
+        newsExcludeKeywords = profile.newsExcludeKeywords,
     )
 
     suspend fun widgetNewsProfiles(appWidgetIds: IntArray): List<WidgetNewsProfile> {
@@ -1406,6 +1523,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         val encodedLauncherSlots = preparePersistedLauncherSlots(config.launcherAppSlots, json) ?: error("Invalid launcher slots")
         val encodedCategories = orderedNewsCategories(config.selectedCategories).joinToString(",") { it.name }
         dataStore.edit { preferences ->
+            val backupBefore = toSettingsBackupProfile(decodeCommonSettings(preferences))
             val categoriesChanged = preferences[Keys.selectedCategories] != encodedCategories
             preferences[Keys.selectedCategories] = encodedCategories
             preferences[Keys.category] = orderedNewsCategories(config.selectedCategories).first().name
@@ -1417,6 +1535,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 invalidateRefreshGeneration(preferences)
                 clearNewsCache(preferences)
             }
+            incrementSettingsBackupRevisionIfChanged(preferences, backupBefore)
         }
     }
 
@@ -1428,6 +1547,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         val safeCategories = orderedCategories(categories).ifEmpty { listOf(NewsCategory.Top) }
         val encoded = safeCategories.joinToString(",") { category -> category.name }
         dataStore.edit {
+            val backupBefore = toSettingsBackupProfile(decodeCommonSettings(it))
             val changed = it[Keys.selectedCategories] != encoded
             it[Keys.selectedCategories] = encoded
             it[Keys.category] = safeCategories.first().name
@@ -1435,23 +1555,40 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 invalidateRefreshGeneration(it)
                 clearNewsCache(it)
             }
+            incrementSettingsBackupRevisionIfChanged(it, backupBefore)
         }
     }
 
     suspend fun updateDisplayCount(count: Int) {
-        dataStore.edit { it[Keys.displayCount] = count.coerceIn(3, 8) }
+        dataStore.edit {
+            val before = toSettingsBackupProfile(decodeCommonSettings(it))
+            it[Keys.displayCount] = count.coerceIn(3, 8)
+            incrementSettingsBackupRevisionIfChanged(it, before)
+        }
     }
 
     suspend fun updateDisplayStyle(style: DisplayStyle) {
-        dataStore.edit { it[Keys.displayStyle] = style.name }
+        dataStore.edit {
+            val before = toSettingsBackupProfile(decodeCommonSettings(it))
+            it[Keys.displayStyle] = style.name
+            incrementSettingsBackupRevisionIfChanged(it, before)
+        }
     }
 
     suspend fun updateInterval(minutes: Long) {
-        dataStore.edit { it[Keys.updateIntervalMinutes] = normalizeUpdateIntervalMinutes(minutes) }
+        dataStore.edit {
+            val before = toSettingsBackupProfile(decodeCommonSettings(it))
+            it[Keys.updateIntervalMinutes] = normalizeUpdateIntervalMinutes(minutes)
+            incrementSettingsBackupRevisionIfChanged(it, before)
+        }
     }
 
     suspend fun updateEconomyMode(enabled: Boolean) {
-        dataStore.edit { it[Keys.economyModeEnabled] = enabled }
+        dataStore.edit {
+            val before = toSettingsBackupProfile(decodeCommonSettings(it))
+            it[Keys.economyModeEnabled] = enabled
+            incrementSettingsBackupRevisionIfChanged(it, before)
+        }
     }
 
     suspend fun updateWeatherEnabled(enabled: Boolean) {
@@ -1463,25 +1600,30 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
 
     suspend fun updateWeatherForecastEnabled(enabled: Boolean) {
         dataStore.edit { preferences ->
+            val backupBefore = toSettingsBackupProfile(decodeCommonSettings(preferences))
             val changed = (preferences[Keys.weatherForecastEnabled] ?: false) != enabled
             preferences[Keys.weatherForecastEnabled] = enabled
             if (changed) invalidateRefreshGeneration(preferences)
+            incrementSettingsBackupRevisionIfChanged(preferences, backupBefore)
         }
     }
 
     suspend fun updateRainAlertEnabled(enabled: Boolean) {
         dataStore.edit {
+            val backupBefore = toSettingsBackupProfile(decodeCommonSettings(it))
             val changed = (it[Keys.rainAlertEnabled] ?: false) != enabled
             it[Keys.rainAlertEnabled] = enabled
             if (changed) {
                 invalidateRainAlertGeneration(it)
                 clearRainAlertCache(it)
             }
+            incrementSettingsBackupRevisionIfChanged(it, backupBefore)
         }
     }
 
     suspend fun updateWeatherLocationMode(mode: WeatherLocationMode) {
         dataStore.edit {
+            val backupBefore = toSettingsBackupProfile(decodeCommonSettings(it))
             val changed = it[Keys.weatherLocationMode] != mode.name
             it[Keys.weatherLocationMode] = mode.name
             it[Keys.weatherEnabled] = mode != WeatherLocationMode.Disabled
@@ -1494,12 +1636,14 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             if (mode == WeatherLocationMode.Disabled) {
                 it.remove(Keys.lastWeatherError)
             }
+            incrementSettingsBackupRevisionIfChanged(it, backupBefore)
         }
     }
 
     suspend fun updateFixedLocationQuery(query: String) {
         val normalized = query.trim()
         dataStore.edit {
+            val backupBefore = toSettingsBackupProfile(decodeCommonSettings(it))
             val changed = it[Keys.fixedLocationQuery].orEmpty() != normalized
             if (!changed) return@edit
             it[Keys.fixedLocationQuery] = normalized
@@ -1511,6 +1655,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 clearWeatherCache(it)
                 clearRainAlertCache(it)
             }
+            incrementSettingsBackupRevisionIfChanged(it, backupBefore)
         }
     }
 
@@ -1523,6 +1668,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     ) {
         dataStore.edit {
             if (!generationMatches(it, expectedGeneration)) return@edit
+            val backupBefore = toSettingsBackupProfile(decodeCommonSettings(it))
             it[Keys.fixedLocationQuery] = query.trim()
             it[Keys.fixedLatitude] = latitude
             it[Keys.fixedLongitude] = longitude
@@ -1530,6 +1676,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
             it[Keys.weatherLocationMode] = WeatherLocationMode.Fixed.name
             it[Keys.weatherEnabled] = true
             it.remove(Keys.lastWeatherError)
+            incrementSettingsBackupRevisionIfChanged(it, backupBefore)
         }
     }
 
@@ -1638,6 +1785,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         val normalized = query.trim()
         if (normalized.isBlank()) return false
         dataStore.edit {
+            val backupBefore = toSettingsBackupProfile(decodeCommonSettings(it))
             val queryChanged = it[Keys.fixedLocationQuery].orEmpty() != normalized
             val modeChanged = it[Keys.weatherLocationMode] != WeatherLocationMode.Fixed.name
             it[Keys.fixedLocationQuery] = normalized
@@ -1653,6 +1801,7 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
                 clearWeatherCache(it)
                 clearRainAlertCache(it)
             }
+            incrementSettingsBackupRevisionIfChanged(it, backupBefore)
         }
         return true
     }
@@ -1984,8 +2133,10 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
     suspend fun updateLauncherAppSlots(slots: List<LauncherAppSlot>): Boolean {
         val encoded = preparePersistedLauncherSlots(slots, json) ?: return false
         dataStore.edit {
+            val backupBefore = toSettingsBackupProfile(decodeCommonSettings(it))
             it[Keys.launcherAppSlotsJson] = encoded
             it.remove(Keys.launcherAppsJson)
+            incrementSettingsBackupRevisionIfChanged(it, backupBefore)
         }
         return true
     }
@@ -2136,7 +2287,41 @@ class WidgetPreferences internal constructor(private val dataStore: DataStore<Pr
         return if (current == Long.MAX_VALUE) 1L else current + 1L
     }
 
+    private fun incrementSettingsBackupRevision(preferences: MutablePreferences) {
+        preferences[Keys.settingsBackupRevision] = nextGeneration(preferences[Keys.settingsBackupRevision] ?: 0L)
+    }
+
+    private fun incrementSettingsBackupRevisionIfChanged(
+        preferences: MutablePreferences,
+        before: SettingsBackupProfile,
+    ) {
+        if (toSettingsBackupProfile(decodeCommonSettings(preferences)) != before) {
+            incrementSettingsBackupRevision(preferences)
+        }
+    }
+
+    private fun managedNewsCategoriesForLiveWidgets(
+        commonCategories: Set<NewsCategory>,
+        commonEnabled: Boolean,
+        records: List<WidgetInstanceConfigRecord>,
+        liveWidgetIds: Set<Int>,
+    ): Set<NewsCategory> {
+        val recordsById = records.associateBy { it.appWidgetId }
+        return buildSet {
+            liveWidgetIds.filter { it > 0 }.forEach { id ->
+                val record = recordsById[id]?.takeIf { it.enabled }
+                if (record == null) {
+                    if (commonEnabled) addAll(commonCategories)
+                } else {
+                    val enabled = record.newsManagementEnabledOverride ?: commonEnabled
+                    if (enabled) addAll(record.selectedCategories.mapNotNull(NewsCategory::fromName))
+                }
+            }
+        }
+    }
+
     private object Keys {
+        val settingsBackupRevision = longPreferencesKey("settings_backup_revision")
         val category = stringPreferencesKey("category")
         val selectedCategories = stringPreferencesKey("selected_categories")
         val displayCount = intPreferencesKey("display_count")

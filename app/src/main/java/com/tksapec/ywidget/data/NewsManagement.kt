@@ -123,6 +123,19 @@ internal fun baselineManagedNews(items: List<NewsItem>, nowMillis: Long): NewsMa
         ManagedNewsArticle(item.url, item.title.take(512), nowMillis, nowMillis, isNew = false, isRead = true)
     }))
 
+internal fun ensureManagedNewsBaseline(
+    previous: NewsManagementEnvelope,
+    items: List<NewsItem>,
+    nowMillis: Long,
+): NewsManagementEnvelope {
+    if (!previous.initialized) return baselineManagedNews(items, nowMillis)
+    val existingUrls = previous.records.mapTo(mutableSetOf()) { it.url }
+    val additions = items.distinctBy { it.url }.filterNot { it.url in existingUrls }.map { item ->
+        ManagedNewsArticle(item.url, item.title.take(512), nowMillis, nowMillis, isNew = false, isRead = true)
+    }
+    return previous.copy(records = boundManagedNews(previous.records + additions, nowMillis))
+}
+
 internal fun ingestManagedNews(
     previous: NewsManagementEnvelope,
     items: List<NewsItem>,

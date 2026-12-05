@@ -47,7 +47,7 @@ Add an opt-in rain alert to the existing Android home-screen widget using Yahoo!
 - Required parameters: `appid`, `coordinates`
 - Use `output=json`, `interval=5`, `past=0`.
 - `coordinates` is longitude,latitude and supports up to 10 points separated by spaces.
-- Client ID must not be committed to the public repository. Resolve it at build time from Gradle property or environment variable `YAHOO_CLIENT_ID`.
+- Superseded for the Yahoo application Client ID: the current repository treats this identifier as public and supplies it through the existing build configuration. Do not interpret the old secret-handling proposal as the current implementation contract. A Yahoo client secret, signing key, or password remains confidential and must not be committed or copied into public diagnostics.
 - A blank Client ID does not affect existing news/weather behavior. It becomes a rain diagnostic error only after the user explicitly enables the rain feature.
 - Validate returned Feature coordinates against requested probes with a bounded tolerance and reject duplicate Features for the same probe.
 - Require recognized observation/forecast weather data for every requested probe; a partial response must be treated as an error rather than as "no rain".

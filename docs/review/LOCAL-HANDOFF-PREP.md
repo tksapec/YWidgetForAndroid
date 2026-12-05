@@ -31,10 +31,10 @@ statusにローカル変更があれば触らず、個別に退避/保全方法�
 リポジトリrootから、まず既存設定を読み取り、承認済みcommitに一致することを確認して順に実行します:
 
 ```powershell
-.gradlew.bat testDebugUnitTest
-.gradlew.bat lintRelease
-.gradlew.bat assembleRelease
-.gradlew.bat signingReport
+.\gradlew.bat testDebugUnitTest
+.\gradlew.bat lintRelease
+.\gradlew.bat assembleRelease
+.\gradlew.bat signingReport
 Get-FileHash .\app\build\outputs\apk\release\app-release.apk -Algorithm SHA256
 & "$env:ANDROID_HOME\build-tools\<installed-version>\apksigner.bat" verify --print-certs .\app\build\outputs\apk\release\app-release.apk
 ```

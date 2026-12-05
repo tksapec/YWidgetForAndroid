@@ -47,6 +47,7 @@ data class WidgetSettings(
     val weatherCode: Int? = null,
     val temperatureCelsius: Double? = null,
     val weatherUpdatedAtMillis: Long = 0L,
+    val weatherAttemptAtMillis: Long = 0L,
     val weatherForecastEnabled: Boolean = false,
     val weatherForecastEnabledOverride: Boolean? = null,
     val weatherForecast: WeatherForecastSnapshot? = null,
@@ -235,21 +236,23 @@ internal fun WidgetSettings.isWeatherRefreshDue(now: Long, scheduledTick: Boolea
     if (scheduledTick && (refreshQueued || newsRefreshing || weatherRefreshing)) return false
     val intervalMillis = effectiveUpdateIntervalMinutes(updateIntervalMinutes, economyModeEnabled)
         .coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
-    val scheduledIntervalDue = scheduledTick && lastRefreshStartedAtMillis > 0L &&
+    val scheduledIntervalDue = scheduledTick && weatherAttemptAtMillis <= 0L && lastRefreshStartedAtMillis > 0L &&
         now >= lastRefreshStartedAtMillis && now - lastRefreshStartedAtMillis >= intervalMillis
     val forecastDue = weatherForecastEnabled && (
-        weatherForecastRetryPending || weatherForecast == null && weatherForecastAttemptAtMillis <= 0L ||
+        weatherForecastRetryPending || weatherForecast == null && weatherForecastAttemptAtMillis <= 0L &&
+            (weatherAttemptAtMillis <= 0L || weatherAttemptAtMillis > now || now - weatherAttemptAtMillis >= intervalMillis) ||
             weatherForecast?.fetchedAtMillis?.let { it <= 0L || it > now || now - it >= intervalMillis } == true ||
             weatherForecastError != null && (weatherForecastAttemptAtMillis <= 0L || weatherForecastAttemptAtMillis > now ||
                 now - weatherForecastAttemptAtMillis >= intervalMillis)
         )
+    val lastAttemptAt = weatherAttemptAtMillis.takeIf { it > 0L } ?: weatherUpdatedAtMillis
     return weatherEnabled &&
         weatherLocationMode != WeatherLocationMode.Disabled &&
         (forecastDue || pendingWeatherRetry ||
-            weatherUpdatedAtMillis <= 0L ||
-                weatherUpdatedAtMillis > now ||
+            lastAttemptAt <= 0L ||
+                lastAttemptAt > now ||
                 scheduledIntervalDue ||
-                now - weatherUpdatedAtMillis >= intervalMillis
+                now - lastAttemptAt >= intervalMillis
             )
 }
 

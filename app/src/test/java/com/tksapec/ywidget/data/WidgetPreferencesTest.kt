@@ -40,6 +40,8 @@ class WidgetPreferencesTest {
         val raw = preferences.encodeSettingsBackup(intArrayOf(1501))!!
         val backup = decodeSettingsBackup(raw)!!
         assertEquals(1, backup.personalProfiles.size)
+        assertNull(backup.personalProfiles.single().overrides?.newsManagementEnabled)
+        assertEquals(false, backup.personalProfiles.single().overrides?.rainAlertEnabled)
         assertFalse(raw.contains("1501"))
         assertFalse(raw.contains("35.1234"))
         assertFalse(raw.contains(source.record.incarnation))
@@ -48,13 +50,15 @@ class WidgetPreferencesTest {
         preferences.updateInterval(60L)
         preferences.updateEconomyMode(false)
         val destination = preferences.setWidgetPersonalizationEnabled(1502, true) as WidgetConfigMutationResult.Saved
-        val scope = preferences.currentSettingsForWidget(1502)
+        val preview = preferences.currentSettingsBackupPreviewSnapshot(setOf(1502))
+        val scope = preview.widgets.getValue(1502).scope
+        assertNull(backup.personalProfiles.single().overrides?.newsManagementEnabled)
         assertTrue(preferences.applySettingsBackup(
             backup,
             profileAssignments = mapOf(1502 to 0),
-            expectedScopes = mapOf(1502 to SettingsBackupExpectedScope(scope.widgetInstanceIncarnation!!, scope.widgetConfigRevision)),
+            expectedScopes = mapOf(1502 to scope),
             liveWidgetIds = setOf(1502),
-            expectedCommonProfile = preferences.currentSettingsBackupProfile(),
+            expectedCommon = preview.common,
         ))
 
         val restoredCommon = preferences.currentSettings()
@@ -67,22 +71,75 @@ class WidgetPreferencesTest {
         assertEquals(setOf(NewsCategory.Domestic), restoredPersonal.selectedCategories)
         assertEquals(15L, restoredPersonal.updateIntervalMinutes)
         assertEquals("Personal-region", restoredPersonal.fixedLocationQuery)
-        assertNull(restoredCommon.fixedLatitude)
-        assertNull(restoredCommon.fixedLongitude)
+        assertEquals(35.1234, restoredCommon.fixedLatitude!!, 0.0001)
+        assertEquals(139.5678, restoredCommon.fixedLongitude!!, 0.0001)
+
+        preferences.updateWeatherForecastEnabled(true)
+        preferences.updateRainAlertEnabled(true)
+        assertTrue(preferences.currentSettingsForWidget(1502).weatherForecastEnabled)
+        assertFalse(preferences.currentSettingsForWidget(1502).rainAlertEnabled)
+        assertEquals(15L, preferences.currentSettingsForWidget(1502).updateIntervalMinutes)
     }
 
     @Test
     fun backupImportRevisionConflictLeavesEveryCommonSettingUntouched() = withPreferences { preferences ->
         preferences.updateSelectedCategories(setOf(NewsCategory.Top, NewsCategory.Business))
         val backup = decodeSettingsBackup(preferences.encodeSettingsBackup(intArrayOf())!!)!!
+        val preview = preferences.currentSettingsBackupPreviewSnapshot(setOf(1503))
         preferences.updateSelectedCategories(setOf(NewsCategory.Top))
         val created = preferences.setWidgetPersonalizationEnabled(1503, true) as WidgetConfigMutationResult.Saved
         val before = preferences.currentSettings()
         val expected = SettingsBackupExpectedScope(created.record.incarnation, created.record.revision - 1)
         assertFalse(preferences.applySettingsBackup(
-            backup, mapOf(1503 to 0), mapOf(1503 to expected), setOf(1503), preferences.currentSettingsBackupProfile(),
+            backup, mapOf(1503 to 0), mapOf(1503 to expected), setOf(1503), preview.common,
         ))
         assertEquals(before.selectedCategories, preferences.currentSettings().selectedCategories)
+    }
+
+    @Test
+    fun disabledPersonalProfileIsExportedAndCanBeExplicitlyMappedToAnotherLiveId() = withPreferences { preferences ->
+        val original = preferences.setWidgetPersonalizationEnabled(1506, true) as WidgetConfigMutationResult.Saved
+        val customized = preferences.updateInstanceUserWidgetConfig(
+            1506, original.record.incarnation, original.record.revision,
+            original.record.toUserWidgetConfig().copy(selectedCategories = setOf(NewsCategory.World), displayCount = 7),
+        ) as WidgetConfigMutationResult.Saved
+        val disabled = preferences.setWidgetPersonalizationEnabled(
+            1506, false, customized.record.incarnation, customized.record.revision,
+        ) as WidgetConfigMutationResult.Saved
+        assertFalse(disabled.record.enabled)
+        val backup = decodeSettingsBackup(preferences.encodeSettingsBackup(intArrayOf(1506))!!)!!
+        assertEquals(1, backup.personalProfiles.size)
+        assertEquals(listOf(NewsCategory.World.name), backup.personalProfiles.single().selectedCategories)
+
+        val destination = preferences.setWidgetPersonalizationEnabled(1507, true) as WidgetConfigMutationResult.Saved
+        val snapshot = preferences.currentSettingsBackupPreviewSnapshot(setOf(1507))
+        assertTrue(preferences.applySettingsBackup(
+            backup,
+            mapOf(1507 to 0),
+            mapOf(1507 to snapshot.widgets.getValue(1507).scope),
+            setOf(1507),
+            snapshot.common,
+        ))
+        val restored = preferences.currentSettingsForWidget(1507)
+        assertTrue(restored.personalizationEnabled)
+        assertEquals(setOf(NewsCategory.World), restored.selectedCategories)
+        assertEquals(destination.record.incarnation, restored.widgetInstanceIncarnation)
+    }
+
+    @Test
+    fun backupPreviewRejectsCommonSettingsChangedAwayAndBack() = withPreferences { preferences ->
+        preferences.updateInterval(30L)
+        val backup = decodeSettingsBackup(preferences.encodeSettingsBackup(intArrayOf())!!)!!
+        val preview = preferences.currentSettingsBackupPreviewSnapshot(setOf(1504))
+        preferences.updateInterval(60L)
+        preferences.updateInterval(30L)
+        val created = preferences.setWidgetPersonalizationEnabled(1504, true) as WidgetConfigMutationResult.Saved
+        val scope = SettingsBackupExpectedScope(created.record.incarnation, created.record.revision)
+        val before = preferences.currentSettings()
+        assertFalse(preferences.applySettingsBackup(
+            backup, mapOf(1504 to 0), mapOf(1504 to scope), setOf(1504), preview.common,
+        ))
+        assertEquals(before.updateIntervalMinutes, preferences.currentSettings().updateIntervalMinutes)
     }
 
     @Test
@@ -2195,6 +2252,40 @@ class WidgetPreferencesTest {
     }
 
     @Test
+    fun commonNewsManagementDoesNotIngestWhenEveryLivePersonalWidgetOptsOut() = withPreferences { preferences ->
+        val widgetId = 1890
+        val created = preferences.setWidgetPersonalizationEnabled(widgetId, true) as WidgetConfigMutationResult.Saved
+        val optedOut = preferences.updateInstanceUserWidgetConfig(
+            widgetId,
+            created.record.incarnation,
+            created.record.revision,
+            created.record.toUserWidgetConfig().copy(newsManagementEnabledOverride = false),
+        ) as WidgetConfigMutationResult.Saved
+        assertTrue(preferences.updateNewsManagementOptions(0, null, 0L, true, false, "", "", activeWidgetIds = setOf(widgetId)))
+        val article = NewsItem("private personalized item", "https://news.example/private-personalized")
+        val before = preferences.currentSettingsForWidget(0).newsManagementRecords.size
+        assertTrue(preferences.saveNewsCategoryResults(
+            listOf(NewsCategoryFetchUpdate(NewsCategory.Top, listOf(article), 5_000L, false, false)),
+            0L,
+            activeWidgetIds = setOf(widgetId),
+        ))
+        assertTrue(preferences.currentNewsCategoryCache().envelope.records.single { it.categoryName == NewsCategory.Top.name }
+            .items.any { it.url == article.url })
+        assertEquals(before, preferences.currentSettingsForWidget(0).newsManagementRecords.size)
+
+        assertTrue(preferences.updateNewsManagementOptions(
+            widgetId, optedOut.record.incarnation, optedOut.record.revision, true, false, "", "", activeWidgetIds = setOf(widgetId),
+        ))
+        val nextArticle = NewsItem("opted in item", "https://news.example/opted-in")
+        assertTrue(preferences.saveNewsCategoryResults(
+            listOf(NewsCategoryFetchUpdate(NewsCategory.Top, listOf(nextArticle), 6_000L, false, false)),
+            0L,
+            activeWidgetIds = setOf(widgetId),
+        ))
+        assertTrue(preferences.currentSettingsForWidget(0).newsManagementRecords.any { it.url == nextArticle.url })
+    }
+
+    @Test
     fun newsHistoryDoesNotIngestWhenNoLiveOptedInWidgetConsumesTheCache() = withPreferences { preferences ->
         val now = System.currentTimeMillis()
         assertTrue(preferences.updateNewsManagementOptions(0, null, 0L, false, false, "", ""))
@@ -2342,6 +2433,68 @@ class WidgetPreferencesTest {
         assertEquals(15L, preferences.currentSettingsForWidget(985).updateIntervalMinutes)
         assertTrue(short.record.revision > first.record.revision)
         assertEquals(second.record.incarnation, preferences.currentSettingsForWidget(986).widgetInstanceIncarnation)
+    }
+
+    @Test
+    fun terminalWeatherFailureRespectsLongEconomyOwnerIntervalOnFastOwnerTicks() = withPreferences { preferences ->
+        preferences.updateEconomyMode(true)
+        preferences.updateInterval(60L)
+        preferences.updateFixedLocationSettings("A")
+        preferences.saveFixedLocation("A", 35.0, 139.0, "A")
+        val fastCreated = preferences.setWidgetPersonalizationEnabled(1901, true) as WidgetConfigMutationResult.Saved
+        val fastConfigured = preferences.updateInstanceUserWidgetConfig(
+            1901, fastCreated.record.incarnation, fastCreated.record.revision,
+            fastCreated.record.toUserWidgetConfig().copy(updateIntervalMinutesOverride = 10L),
+        ) as WidgetConfigMutationResult.Saved
+        val longCreated = preferences.setWidgetPersonalizationEnabled(1902, true) as WidgetConfigMutationResult.Saved
+        preferences.updateInstanceUserWidgetConfig(
+            1902, longCreated.record.incarnation, longCreated.record.revision,
+            longCreated.record.toUserWidgetConfig().copy(
+                weatherLocationModeOverride = WeatherLocationMode.Fixed,
+                fixedLocationQueryOverride = "B",
+                updateIntervalMinutesOverride = null,
+            ),
+        ) as WidgetConfigMutationResult.Saved
+        val longSettings = preferences.currentSettingsForWidget(1902)
+        assertEquals(60L, longSettings.updateIntervalMinutes)
+        assertTrue(longSettings.economyModeEnabled)
+
+        val start = System.currentTimeMillis()
+        suspend fun runAt(now: Long): Int {
+            val generation = preferences.currentSettings().refreshGeneration
+            var calls = 0
+            com.tksapec.ywidget.work.executeWeatherRefresh(
+                preferences,
+                setOf(1901, 1902),
+                -1,
+                emptyList(),
+                manualInvocation = false,
+                dueOnly = true,
+                expectedGeneration = generation,
+                runAttemptCount = 0,
+                nowMillis = now,
+                hasLocationPermission = { false },
+                resolveTarget = { settings, _ ->
+                    if (settings.fixedLocationQuery == "B") com.tksapec.ywidget.work.WeatherTarget(36.0, 140.0, "B")
+                    else com.tksapec.ywidget.work.WeatherTarget(35.0, 139.0, "A")
+                },
+                fetchWeather = { latitude, _ ->
+                    calls++
+                    if (latitude == 36.0) throw IllegalStateException("terminal fixture failure")
+                    com.tksapec.ywidget.network.CurrentWeather(1, 10.0, now)
+                },
+                isTransientFailure = { false },
+                fetchCompletedAtMillis = { now },
+            )
+            return calls
+        }
+
+        assertEquals(2, runAt(start)) // Initial fetch: A succeeds, B has a terminal failure.
+        assertFalse(preferences.currentSettingsForWidget(1902).isWeatherRefreshDue(start + 20 * 60_000L))
+        assertEquals(1, runAt(start + 20 * 60_000L)) // The 20-minute effective A interval drives this tick; B stays throttled.
+        assertEquals(2, runAt(start + 120 * 60_000L)) // B retries at its 120-minute effective interval.
+        assertEquals(start + 120 * 60_000L, preferences.currentSettingsForWidget(1902).weatherAttemptAtMillis)
+        assertTrue(fastConfigured.record.revision > fastCreated.record.revision)
     }
 
     @Test

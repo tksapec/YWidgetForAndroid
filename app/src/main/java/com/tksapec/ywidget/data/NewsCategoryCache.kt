@@ -10,6 +10,7 @@ data class NewsCategoryCacheRecord(
     val categoryName: String,
     val items: List<NewsItem>,
     val successAtMillis: Long = 0L,
+    val lastAttemptAtMillis: Long = 0L,
     val lastError: String? = null,
     val retryPending: Boolean = false,
     val unresolvedFailure: Boolean = false,
@@ -74,6 +75,7 @@ internal fun isValidNewsCategoryCache(envelope: NewsCategoryCacheEnvelope): Bool
     return envelope.records.all { record ->
         NewsCategory.entries.any { it.name == record.categoryName } &&
             record.successAtMillis >= 0L &&
+            record.lastAttemptAtMillis >= 0L &&
             (record.refreshGeneration == null || record.refreshGeneration >= 0L) &&
             record.items.size <= MAX_PERSISTED_NEWS_ITEMS &&
             record.items.all { item ->
@@ -189,11 +191,11 @@ internal fun planSharedNewsCategories(
     val due = effectiveCategories.filter { category ->
         val record = cacheByCategory[category]
         (category in legacyRetryCategories || record?.retryPending == true || record?.refreshing == true ||
-            record == null || record.successAtMillis <= 0L || record.successAtMillis > nowMillis ||
-            profiles.asSequence().filter { category in it.categories }.any { profile ->
+            record == null || profiles.asSequence().filter { category in it.categories }.any { profile ->
+                val lastAttempt = record.lastAttemptAtMillis.takeIf { it > 0L } ?: record.successAtMillis
                 val freshnessMillis = effectiveUpdateIntervalMinutes(profile.intervalMinutes, profile.economyModeEnabled)
                     .coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
-                nowMillis - record.successAtMillis >= freshnessMillis
+                lastAttempt <= 0L || lastAttempt > nowMillis || nowMillis - lastAttempt >= freshnessMillis
             })
     }
     return orderedNewsCategories(due.toSet()).toSet()
