@@ -103,4 +103,50 @@ class SettingsBackupTest {
             )),
         )))
     }
+
+    @Test
+    fun maximumSupportedPersonalProfileCountEncodesAndDecodesSymmetrically() {
+        val structurallyLargestProfile = profile.copy(
+            selectedCategories = NewsCategory.entries.map { it.name },
+            launcherAppSlots = (0..2).map { slot ->
+                LauncherAppSlot(slot, LauncherAppShortcut("App $slot", "com.example.app$slot"))
+            },
+            fixedLocationQuery = "r".repeat(256),
+            newsIncludeKeywords = listOf("a".repeat(128), "b".repeat(128), "c".repeat(128), "d".repeat(125)).joinToString(","),
+            newsExcludeKeywords = listOf("e".repeat(128), "f".repeat(128), "g".repeat(128), "h".repeat(125)).joinToString(","),
+        )
+        val personal = structurallyLargestProfile.copy(overrides = SettingsBackupOverrides(
+            updateIntervalMinutes = structurallyLargestProfile.updateIntervalMinutes,
+            weatherLocationMode = structurallyLargestProfile.weatherLocationMode,
+            fixedLocationQuery = structurallyLargestProfile.fixedLocationQuery,
+            weatherForecastEnabled = structurallyLargestProfile.weatherForecastEnabled,
+            rainAlertEnabled = structurallyLargestProfile.rainAlertEnabled,
+            newsManagementEnabled = structurallyLargestProfile.newsManagementEnabled,
+            newsUnreadOnly = structurallyLargestProfile.newsUnreadOnly,
+            newsIncludeKeywords = structurallyLargestProfile.newsIncludeKeywords,
+            newsExcludeKeywords = structurallyLargestProfile.newsExcludeKeywords,
+        ))
+        val backup = SettingsBackupDocument(
+            common = structurallyLargestProfile,
+            personalProfiles = List(MAX_SETTINGS_BACKUP_PROFILES) { personal },
+        )
+        val encoded = encodeSettingsBackup(backup)
+        assertTrue("maximum supported profile count must be encodable", encoded != null)
+        assertTrue(encoded!!.toByteArray(Charsets.UTF_8).size <= MAX_SETTINGS_BACKUP_BYTES)
+        assertEquals(backup, decodeSettingsBackup(encoded))
+        assertNull(encodeSettingsBackup(backup.copy(personalProfiles = backup.personalProfiles + personal)))
+    }
+
+    @Test
+    fun maximumValidUtf8ProfileRoundTripsWithinTheByteLimit() {
+        val unicodeProfile = profile.copy(
+            fixedLocationQuery = "東京".repeat(128),
+            newsIncludeKeywords = listOf("東".repeat(126), "京".repeat(126), "雨".repeat(126), "雲".repeat(126)).joinToString(","),
+            newsExcludeKeywords = listOf("西".repeat(126), "北".repeat(126), "南".repeat(126), "風".repeat(126)).joinToString(","),
+        )
+        val encoded = encodeSettingsBackup(SettingsBackupDocument(common = unicodeProfile))!!
+        assertTrue(encoded.toByteArray(Charsets.UTF_8).size <= MAX_SETTINGS_BACKUP_BYTES)
+        assertEquals(unicodeProfile, decodeSettingsBackup(encoded)?.common)
+        assertNull(decodeSettingsBackup(ByteArray(MAX_SETTINGS_BACKUP_BYTES + 1) { ' '.code.toByte() }))
+    }
 }

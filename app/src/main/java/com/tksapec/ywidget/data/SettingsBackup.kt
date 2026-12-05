@@ -101,7 +101,12 @@ internal const val LEGACY_SETTINGS_BACKUP_SCHEMA_VERSION = 1
 internal const val MAX_SETTINGS_BACKUP_BYTES = 256 * 1024
 internal const val MAX_SETTINGS_BACKUP_PROFILES = 64
 internal const val MAX_SETTINGS_BACKUP_JSON_DEPTH = 16
-internal const val MAX_SETTINGS_BACKUP_JSON_ELEMENTS = 4096
+// Current v2's largest legal document (64 profiles, 7 categories, 3 populated
+// launcher slots per profile, and all 9 nullable overrides) contains 5,383
+// key/value/container nodes under StrictBackupJsonStructure's counting rule.
+// Keep a bounded margin while the independent 256 KiB byte and depth limits
+// continue to constrain hostile input.
+internal const val MAX_SETTINGS_BACKUP_JSON_ELEMENTS = 6144
 
 internal fun validateSettingsBackup(value: SettingsBackupDocument): Boolean =
     value.schemaVersion in LEGACY_SETTINGS_BACKUP_SCHEMA_VERSION..SETTINGS_BACKUP_SCHEMA_VERSION &&

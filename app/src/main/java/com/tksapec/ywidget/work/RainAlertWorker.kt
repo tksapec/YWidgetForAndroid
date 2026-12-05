@@ -626,39 +626,47 @@ class RainAlertWorker(
         private const val COMMON_SCOPE = "common"
 
         suspend fun scheduleFromSettings(context: Context) {
+            val outcome = scheduleFromSettingsOutcome(context)
+            if (outcome.status == WorkSchedulingStatus.Failed) error(outcome.userMessage())
+        }
+
+        internal suspend fun scheduleFromSettingsOutcome(context: Context): WorkSchedulingOutcome = captureWorkSchedulingOutcome {
             rainAlertScheduleCoordinator.runSerialized {
                 val preferences = WidgetPreferences(context)
-                val settings = preferences.currentSettings()
                 if (!hasPlacedWidgets(context) || !hasAnyConfiguredRain(context, preferences)) {
                     cancelInternal(context)
-                    return@runSerialized
+                    return@runSerialized WorkSchedulingOutcome.NotRequired
                 }
                 if (BuildConfig.YAHOO_CLIENT_ID.isBlank()) {
                     cancelInternal(context)
                     recordClientIdMissing(context, preferences)
-                    return@runSerialized
+                    return@runSerialized WorkSchedulingOutcome.YahooClientIdMissing
                 }
                 scheduleInternal(context)
             }
         }
 
-        suspend fun enqueueImmediateIfConfigured(context: Context): Boolean {
-            return rainAlertScheduleCoordinator.runSerialized {
-                val preferences = WidgetPreferences(context)
-                val settings = preferences.currentSettings()
-                if (!hasPlacedWidgets(context) || !hasAnyConfiguredRain(context, preferences)) {
-                    cancelInternal(context)
-                    return@runSerialized false
+        suspend fun enqueueImmediateIfConfigured(context: Context): Boolean =
+            enqueueImmediateIfConfiguredOutcome(context).status == WorkSchedulingStatus.Scheduled
+
+        internal suspend fun enqueueImmediateIfConfiguredOutcome(context: Context): WorkSchedulingOutcome =
+            captureWorkSchedulingOutcome {
+                rainAlertScheduleCoordinator.runSerialized {
+                    val preferences = WidgetPreferences(context)
+                    if (!hasPlacedWidgets(context) || !hasAnyConfiguredRain(context, preferences)) {
+                        cancelInternal(context)
+                        return@runSerialized WorkSchedulingOutcome.NotRequired
+                    }
+                    if (BuildConfig.YAHOO_CLIENT_ID.isBlank()) {
+                        cancelInternal(context)
+                        recordClientIdMissing(context, preferences)
+                        return@runSerialized WorkSchedulingOutcome.YahooClientIdMissing
+                    }
+                    val periodic = scheduleInternal(context)
+                    if (!periodic.isAcceptable) return@runSerialized periodic
+                    if (enqueueImmediateInternal(context, force = true)) WorkSchedulingOutcome.Scheduled
+                    else WorkSchedulingOutcome.Failed
                 }
-                if (BuildConfig.YAHOO_CLIENT_ID.isBlank()) {
-                    cancelInternal(context)
-                    recordClientIdMissing(context, preferences)
-                    return@runSerialized false
-                }
-                scheduleInternal(context)
-                enqueueImmediateInternal(context, force = true)
-                true
-            }
         }
 
         suspend fun enqueueManualRequests(
@@ -703,7 +711,7 @@ class RainAlertWorker(
             }
         }
 
-        private suspend fun scheduleInternal(context: Context) {
+        private suspend fun scheduleInternal(context: Context): WorkSchedulingOutcome = awaitWorkSchedulingOperation {
             val request = PeriodicWorkRequestBuilder<RainAlertWorker>(
                 rainAlertPeriodicIntervalMinutes(),
                 TimeUnit.MINUTES,
@@ -724,14 +732,18 @@ class RainAlertWorker(
             scopes: Array<String>? = null,
             manualRequestIds: Array<String>? = null,
         ): Boolean {
-            return runCatching {
+            return try {
                 WorkManager.getInstance(context).enqueueUniqueWork(
                     UNIQUE_IMMEDIATE_WORK,
                     ExistingWorkPolicy.APPEND_OR_REPLACE,
                     immediateRequest(force = force, scopes = scopes, manualRequestIds = manualRequestIds),
                 ).await()
                 true
-            }.getOrDefault(false)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                false
+            }
         }
 
         private suspend fun cancelInternal(context: Context) {

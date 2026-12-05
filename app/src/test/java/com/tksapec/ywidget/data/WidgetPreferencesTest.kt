@@ -127,6 +127,35 @@ class WidgetPreferencesTest {
     }
 
     @Test
+    fun productionDataStoreBackupExportsAndRestoresAll64PersonalProfiles() = withPreferences { preferences ->
+        val widgetIds = (2_100..2_163).toList()
+        widgetIds.forEach { id ->
+            assertTrue(preferences.setWidgetPersonalizationEnabled(id, true) is WidgetConfigMutationResult.Saved)
+        }
+
+        val raw = preferences.encodeSettingsBackup(widgetIds.toIntArray())
+        assertNotNull(raw)
+        val backup = decodeSettingsBackup(raw!!)
+        assertNotNull(backup)
+        assertEquals(MAX_SETTINGS_BACKUP_PROFILES, backup!!.personalProfiles.size)
+
+        val snapshot = preferences.currentSettingsBackupPreviewSnapshot(widgetIds.toSet())
+        val assignments = widgetIds.mapIndexed { index, id -> id to index }.toMap()
+        val expected = widgetIds.associateWith { snapshot.widgets.getValue(it).scope }
+        assertTrue(preferences.applySettingsBackup(
+            backup,
+            assignments,
+            expected,
+            widgetIds.toSet(),
+            snapshot.common,
+        ))
+        assertTrue(preferences.currentSettingsForWidget(widgetIds.last()).personalizationEnabled)
+        assertEquals(MAX_SETTINGS_BACKUP_PROFILES, decodeSettingsBackup(
+            preferences.encodeSettingsBackup(widgetIds.toIntArray())!!,
+        )!!.personalProfiles.size)
+    }
+
+    @Test
     fun backupPreviewRejectsCommonSettingsChangedAwayAndBack() = withPreferences { preferences ->
         preferences.updateInterval(30L)
         val backup = decodeSettingsBackup(preferences.encodeSettingsBackup(intArrayOf())!!)!!

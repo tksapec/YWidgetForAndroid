@@ -905,17 +905,25 @@ class RefreshWorker(
         }
 
         suspend fun schedulePeriodicFromSettings(context: Context) {
-            val preferences = WidgetPreferences(context)
-            val settings = preferences.currentSettings()
-            val profiles = context.widgetNewsProfiles()
-            if (profiles.isEmpty()) return
-            val interval = profiles.minOf {
-                com.tksapec.ywidget.data.effectiveUpdateIntervalMinutes(it.intervalMinutes, it.economyModeEnabled)
-            }
-            schedulePeriodic(context, interval.coerceAtLeast(10L))
+            val outcome = schedulePeriodicFromSettingsOutcome(context)
+            if (outcome.status == WorkSchedulingStatus.Failed) error(outcome.userMessage())
         }
 
-        fun schedulePeriodic(context: Context, intervalMinutes: Long) {
+        internal suspend fun schedulePeriodicFromSettingsOutcome(context: Context): WorkSchedulingOutcome =
+            captureWorkSchedulingOutcome {
+                val profiles = context.widgetNewsProfiles()
+                if (profiles.isEmpty()) {
+                    WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_PERIODIC_WORK).await()
+                    return@captureWorkSchedulingOutcome WorkSchedulingOutcome.NotRequired
+                }
+                val interval = profiles.minOf {
+                    com.tksapec.ywidget.data.effectiveUpdateIntervalMinutes(it.intervalMinutes, it.economyModeEnabled)
+                }
+                schedulePeriodic(context, interval.coerceAtLeast(10L))
+        }
+
+        private suspend fun schedulePeriodic(context: Context, intervalMinutes: Long): WorkSchedulingOutcome =
+            awaitWorkSchedulingOperation {
             val request = PeriodicWorkRequestBuilder<RefreshTriggerWorker>(
                 periodicIntervalMinutes(intervalMinutes),
                 TimeUnit.MINUTES,
@@ -928,7 +936,7 @@ class RefreshWorker(
                 UNIQUE_PERIODIC_WORK,
                 ExistingPeriodicWorkPolicy.UPDATE,
                 request,
-            )
+            ).await()
         }
 
         suspend fun cancelAll(context: Context) {

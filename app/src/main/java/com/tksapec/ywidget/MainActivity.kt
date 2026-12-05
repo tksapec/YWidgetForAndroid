@@ -87,6 +87,8 @@ import com.tksapec.ywidget.widget.YWidgetReceiver
 import com.tksapec.ywidget.widget.safeUpdateAll
 import com.tksapec.ywidget.work.RainAlertWorker
 import com.tksapec.ywidget.work.RefreshWorker
+import com.tksapec.ywidget.work.WorkSchedulingStatus
+import com.tksapec.ywidget.work.combineWorkSchedulingOutcomes
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -154,8 +156,11 @@ class MainActivity : ComponentActivity() {
         if (hasPlacedWidgets()) {
             lifecycleScope.launch {
                 try {
-                    RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
-                    RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                    val scheduling = combineWorkSchedulingOutcomes(
+                        RefreshWorker.schedulePeriodicFromSettingsOutcome(this@MainActivity),
+                        RainAlertWorker.scheduleFromSettingsOutcome(this@MainActivity),
+                    )
+                    if (!scheduling.isAcceptable) settingsOperationMessage.value = scheduling.userMessage()
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
@@ -350,7 +355,7 @@ class MainActivity : ComponentActivity() {
                                         saveInstanceConfig(targetWidgetId, state.settings) { it.copy(updateIntervalMinutesOverride = minutes) }
                                     } else if (minutes != null) preferences.updateInterval(minutes)
                                     if (this@MainActivity.hasPlacedWidgets()) {
-                                        RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
+                                        RefreshWorker.schedulePeriodicFromSettingsOutcome(this@MainActivity).requireAcceptable()
                                         if (targetWidgetId > 0) RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
                                         report("更新間隔を保存しました。実行時刻はAndroidの制約により前後します。")
                                     } else {
@@ -375,13 +380,13 @@ class MainActivity : ComponentActivity() {
                                                 fixedLocationQueryOverride = if (mode == null) null else it.fixedLocationQueryOverride,
                                             )
                                         }
-                                        RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
+                                        RefreshWorker.schedulePeriodicFromSettingsOutcome(this@MainActivity).requireAcceptable()
                                         RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
-                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                                        RainAlertWorker.scheduleFromSettingsOutcome(this@MainActivity).requireAcceptable()
                                         safeUpdateAll(this@MainActivity)
                                     } else if (mode != null) preferences.updateWeatherLocationMode(mode)
                                     settingsOperationMessage.value = if (mode == WeatherLocationMode.Disabled) {
-                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                                        RainAlertWorker.scheduleFromSettingsOutcome(this@MainActivity).requireAcceptable()
                                         if (safeUpdateAll(this@MainActivity)) "天気表示を無効にしました"
                                         else "設定を保存しましたが、ウィジェット表示を更新できませんでした"
                                     } else if (targetWidgetId > 0) {
@@ -406,15 +411,15 @@ class MainActivity : ComponentActivity() {
                                         saveInstanceConfig(targetWidgetId, state.settings) {
                                             it.copy(rainAlertEnabledOverride = enabled)
                                         }
-                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                                        RainAlertWorker.scheduleFromSettingsOutcome(this@MainActivity).requireAcceptable()
                                         if (enabled == true) RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
                                     } else {
                                         if (enabled != null) preferences.updateRainAlertEnabled(enabled)
                                     }
                                     if (targetWidgetId == 0 && enabled == true) {
-                                        RainAlertWorker.enqueueImmediateIfConfigured(this@MainActivity)
+                                        RainAlertWorker.enqueueImmediateIfConfiguredOutcome(this@MainActivity).requireAcceptable()
                                     } else if (targetWidgetId == 0 && enabled == false) {
-                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                                        RainAlertWorker.scheduleFromSettingsOutcome(this@MainActivity).requireAcceptable()
                                     }
                                     settingsOperationMessage.value = if (safeUpdateAll(this@MainActivity)) {
                                         if (enabled == true) "雨予報を有効にしました" else "雨予報を無効にしました"
@@ -466,9 +471,9 @@ class MainActivity : ComponentActivity() {
                                             it.copy(weatherLocationModeOverride = WeatherLocationMode.Fixed, fixedLocationQueryOverride = query.trim())
                                         }
                                         settingsSaved = true
-                                        RefreshWorker.schedulePeriodicFromSettings(this@MainActivity)
+                                        RefreshWorker.schedulePeriodicFromSettingsOutcome(this@MainActivity).requireAcceptable()
                                         RefreshWorker.enqueueImmediateForWidget(this@MainActivity, targetWidgetId)
-                                        RainAlertWorker.scheduleFromSettings(this@MainActivity)
+                                        RainAlertWorker.scheduleFromSettingsOutcome(this@MainActivity).requireAcceptable()
                                         safeUpdateAll(this@MainActivity)
                                     } else if (!preferences.updateFixedLocationSettings(query)) {
                                         report(FixedLocationSaveResult(saved = false, scheduled = false, rendered = false, message = "固定地域を入力してください"))
@@ -986,15 +991,11 @@ private fun SettingsScreen(
                                     false
                                 }
                                 if (ok) {
-                                val schedulesRestored = try {
-                                    RefreshWorker.schedulePeriodicFromSettings(context)
-                                    RainAlertWorker.scheduleFromSettings(context)
-                                    true
-                                } catch (error: CancellationException) {
-                                    throw error
-                                } catch (_: Exception) {
-                                    false
-                                }
+                                val scheduling = combineWorkSchedulingOutcomes(
+                                    RefreshWorker.schedulePeriodicFromSettingsOutcome(context),
+                                    RainAlertWorker.scheduleFromSettingsOutcome(context),
+                                )
+                                val schedulesRestored = scheduling.isAcceptable
                                 val widgetsRendered = try {
                                     safeUpdateAll(context)
                                 } catch (error: CancellationException) {
@@ -1003,9 +1004,10 @@ private fun SettingsScreen(
                                     false
                                 }
                                 operationMessage = when {
-                                    !schedulesRestored && !widgetsRendered -> "設定は復元しましたが、更新予約とウィジェット描画に失敗しました"
-                                    !schedulesRestored -> "設定は復元し、ウィジェットを描画しましたが、更新予約に失敗しました"
+                                    !schedulesRestored && !widgetsRendered -> "設定は復元しましたが、${scheduling.userMessage()}。ウィジェット描画にも失敗しました"
+                                    !schedulesRestored -> "設定は復元し、ウィジェットを描画しましたが、${scheduling.userMessage()}"
                                     !widgetsRendered -> "設定と更新予約を復元しましたが、ウィジェット描画に失敗しました"
+                                    scheduling.status == WorkSchedulingStatus.NotRequired -> "設定を復元し、再描画しました。自動更新の対象がないため予約していません"
                                     else -> "設定・更新予約を復元し、ウィジェットを再描画しました"
                                 }
                                 } else operationMessage = "対象Widgetまたは設定がプレビュー後に変更されたか、ファイルを適用できませんでした。変更は適用していません"
@@ -1198,13 +1200,22 @@ private fun SettingsScreen(
                 role = Role.Switch,
                 onValueChange = { enabled ->
                     uiScope.launch {
-                        val ok = runCatching { WidgetPreferences(context).updateEconomyMode(enabled); true }.getOrDefault(false)
+                        val ok = try {
+                            WidgetPreferences(context).updateEconomyMode(enabled)
+                            true
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            false
+                        }
                         if (ok) {
-                            val scheduleOk = runCatching { RefreshWorker.schedulePeriodicFromSettings(context); true }.getOrDefault(false)
-                            operationMessage = if (scheduleOk) {
-                                if (enabled) "節約モードを有効にしました。希望間隔は維持し、定期更新を最長2倍へ延長します"
-                                else "節約モードを解除し、希望間隔 ${settings.updateIntervalMinutes}分へ戻しました"
-                            } else "節約設定は保存しましたが、更新の再予約に失敗しました"
+                            val scheduling = RefreshWorker.schedulePeriodicFromSettingsOutcome(context)
+                            operationMessage = when {
+                                !scheduling.isAcceptable -> "節約設定は保存しましたが、${scheduling.userMessage()}"
+                                scheduling.status == WorkSchedulingStatus.NotRequired -> "節約設定を保存しました。ウィジェット未配置のため定期更新は登録していません"
+                                enabled -> "節約モードを有効にしました。希望間隔は維持し、定期更新を最長2倍へ延長します"
+                                else -> "節約モードを解除し、希望間隔 ${settings.updateIntervalMinutes}分へ戻しました"
+                            }
                         } else operationMessage = "節約設定を保存できませんでした"
                     }
                 },

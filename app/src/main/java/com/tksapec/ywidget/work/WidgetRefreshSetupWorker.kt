@@ -60,12 +60,15 @@ class WidgetRefreshSetupWorker(
         val preferences = WidgetPreferences(context)
         preferences.pruneWidgetInstanceConfigs(placedWidgetIds(context))
         RefreshWorker.reconcileQueuedState(context, preferences)
-        RefreshWorker.schedulePeriodicFromSettings(context)
+        val refreshSchedule = RefreshWorker.schedulePeriodicFromSettingsOutcome(context)
+        if (refreshSchedule.status == WorkSchedulingStatus.Failed) error(refreshSchedule.userMessage())
         if (inputData.getBoolean(INPUT_REFRESH_IMMEDIATELY, false)) {
             RefreshWorker.enqueueImmediateByUser(context, includeRainAlert = false)
-            RainAlertWorker.enqueueImmediateIfConfigured(context)
+            val rainImmediate = RainAlertWorker.enqueueImmediateIfConfiguredOutcome(context)
+            if (rainImmediate.status == WorkSchedulingStatus.Failed) error(rainImmediate.userMessage())
         } else {
-            RainAlertWorker.scheduleFromSettings(context)
+            val rainSchedule = RainAlertWorker.scheduleFromSettingsOutcome(context)
+            if (rainSchedule.status == WorkSchedulingStatus.Failed) error(rainSchedule.userMessage())
             RefreshWorker.enqueueImmediateIfDueFromSettings(context)
         }
         safeUpdateAll(context)
