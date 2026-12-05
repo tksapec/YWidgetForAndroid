@@ -1,10 +1,12 @@
 # Yahoo Rain Alert Implementation Plan
 
+> Historical implementation plan. Its original Client ID secret-handling proposal is superseded by the public application-identifier policy in the current specification and `docs/YAHOO_RAIN_API_SETUP.md`. Secrets such as signing keys and passwords remain confidential.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add a Yahoo! Weather API based near-term rain warning bar to YWidgetForAndroid without coupling it to the existing news/weather refresh worker.
+**Goal (historical):** Add a Yahoo! Weather API based near-term rain warning bar to YWidgetForAndroid without coupling it to the existing news/weather refresh worker.
 
-**Architecture:** Add a pure rain-alert domain/policy module, a Yahoo JSON HTTP client, persistent rain-alert fields in WidgetPreferences, and a dedicated 15-minute RainAlertWorker. The worker resolves the existing weather location, queries the center plus 8 surrounding points, evaluates center/nearby rainfall separately, saves only the derived alert state, and redraws the widget. The Yahoo Client ID is injected through BuildConfig from `YAHOO_CLIENT_ID` rather than committed.
+**Architecture (historical proposal):** Add a pure rain-alert domain/policy module, a Yahoo JSON HTTP client, persistent rain-alert fields in WidgetPreferences, and a dedicated 15-minute RainAlertWorker. The worker resolves the existing weather location, queries the center plus 8 surrounding points, evaluates center/nearby rainfall separately, saves only the derived alert state, and redraws the widget. **Superseded:** the original Yahoo Client ID secret-handling proposal is not the current implementation contract.
 
 **Tech Stack:** Kotlin 2.0.21, Android SDK 35, DataStore Preferences, WorkManager 2.10.0, Glance 1.1.1, Fused Location Provider, kotlinx.serialization JSON.
 
@@ -17,7 +19,7 @@
 - Probe radius is approximately 3 km with 9 total points.
 - Center forecast horizon is 60 minutes; nearby-only horizon is 30 minutes.
 - Rain worker periodic interval is 15 minutes; alert data expires after 45 minutes.
-- Do not commit the Yahoo Client ID.
+- **Superseded:** the original proposal not to commit the Yahoo Client ID was replaced by the public application-identifier policy in the current specification. Secrets such as signing keys and passwords remain confidential.
 
 ---
 
@@ -48,7 +50,9 @@
 - [ ] Implement URL generation with `appid`, `coordinates`, `output=json`, `interval=5`, `past=0` and network timeouts.
 - [ ] Validate HTTP status and malformed/empty response handling without swallowing coroutine cancellation in callers.
 
-### Task 3: Build-time Client ID configuration
+### Task 3: Build-time Client ID configuration (historical; superseded)
+
+This task describes the original configuration proposal. The current repository supplies the Yahoo application identifier using the existing build configuration; consult `docs/YAHOO_RAIN_API_SETUP.md`.
 
 **Files:**
 - Modify: `app/build.gradle.kts`
@@ -121,6 +125,6 @@
 **Files:** all changed files.
 
 - [ ] Re-fetch every changed file from GitHub and review compile-level imports/signatures.
-- [ ] Review WorkManager uniqueness, stale-data behavior, location permission behavior, Client ID absence, HTTP error/retry behavior and widget vertical layout.
+- [ ] Review WorkManager uniqueness, stale-data behavior, location permission behavior, public Client ID configuration, HTTP error/retry behavior and widget vertical layout. (The original “Client ID absence” check is superseded.)
 - [ ] Compare branch against `fix/review-completion` and ensure only intended feature/docs changes remain.
 - [ ] Because GitHub Actions must not run and the current container cannot resolve github.com for Gradle dependency retrieval, explicitly report any verification that cannot be executed rather than claiming it passed.

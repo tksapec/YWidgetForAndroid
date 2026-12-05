@@ -11,6 +11,18 @@ import org.junit.Test
 
 class RainAlertDisplayTest {
     @Test
+    fun rainBannerForegroundMeetsContrastForWarningColors() {
+        assertTrue(rainAlertUsesDarkForeground(RainAlertLevel.Soon, isHeavy = false))
+        assertTrue(rainAlertUsesDarkForeground(RainAlertLevel.Watch, isHeavy = false))
+        assertFalse(rainAlertUsesDarkForeground(RainAlertLevel.Imminent, isHeavy = false))
+        assertFalse(rainAlertUsesDarkForeground(RainAlertLevel.Raining, isHeavy = true))
+        assertTrue(contrastRatio(0xFFEF6C00.toInt(), 0xFF151515.toInt()) >= 4.5)
+        assertTrue(contrastRatio(0xFFF9A825.toInt(), 0xFF151515.toInt()) >= 4.5)
+        assertTrue(contrastRatio(0xFFBF360C.toInt(), 0xFFFFFFFF.toInt()) >= 4.5)
+        assertTrue(contrastRatio(0xFFC62828.toInt(), 0xFFFFFFFF.toInt()) >= 4.5)
+    }
+
+    @Test
     fun noAlertProducesNoBanner() {
         assertNull(rainAlertDisplay(WidgetSettings(), now = 10_000L))
     }
@@ -202,4 +214,20 @@ class RainAlertDisplayTest {
         rainAlertNearbyOnly = nearbyOnly,
         rainAlertUpdatedAtMillis = updatedAt,
     )
+
+    private fun contrastRatio(background: Int, foreground: Int): Double {
+        val first = luminance(background)
+        val second = luminance(foreground)
+        val lighter = maxOf(first, second)
+        val darker = minOf(first, second)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    private fun luminance(color: Int): Double {
+        fun channel(shift: Int): Double {
+            val value = ((color ushr shift) and 0xFF) / 255.0
+            return if (value <= 0.04045) value / 12.92 else Math.pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
 }

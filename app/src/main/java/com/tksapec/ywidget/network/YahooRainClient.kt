@@ -18,32 +18,40 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-open class YahooRainException(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class YahooRainException(message: String) : IOException(message)
 
 class YahooRainHttpException(val responseCode: Int) :
     YahooRainException("Yahoo rain request failed: HTTP $responseCode")
 
-class YahooRainParseException(message: String, cause: Throwable? = null) :
-    YahooRainException(message, cause)
+open class YahooRainParseException(message: String, @Suppress("UNUSED_PARAMETER") cause: Throwable? = null) :
+    YahooRainException(message)
+class YahooRainTransportException : YahooRainException("Yahoo rain request failed")
 
-internal class YahooRainClient(private val clientId: String) {
+internal class YahooRainClient(
+    private val clientId: String,
+    private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
+) {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun fetch(points: List<RainProbePoint>): List<RainObservation> {
         val url = buildRequestUrl(points)
-        val connection = URL(url).openConnection() as HttpURLConnection
-        connection.connectTimeout = 10_000
-        connection.readTimeout = 10_000
-        connection.requestMethod = "GET"
-        connection.setRequestProperty("User-Agent", "YWidgetForAndroid/1.2")
-
         return try {
-            val responseCode = connection.responseCode
-            if (responseCode !in 200..299) throw YahooRainHttpException(responseCode)
-            val body = connection.inputStream.bufferedReader().use { it.readText() }
-            parseRainObservations(body, points)
-        } finally {
-            connection.disconnect()
+            executeHttpRequest(URL(url), MAX_YAHOO_BYTES, connectionFactory).use { response ->
+                val responseCode = response.responseCode
+                if (responseCode !in 200..299) throw YahooRainHttpException(responseCode)
+                val body = try { response.openBody().bufferedReader(Charsets.UTF_8).use { it.readText() } }
+                catch (_: ResponseTooLargeException) { throw YahooRainResponseTooLargeException() }
+                catch (_: HttpProtocolException) { throw YahooRainParseException("Yahoo rain response encoding or compression is invalid") }
+                catch (_: java.util.zip.ZipException) { throw YahooRainParseException("Yahoo rain response compression is invalid") }
+                parseRainObservations(body, points)
+            }
+        } catch (error: YahooRainException) {
+            throw error
+        } catch (_: HttpProtocolException) {
+            throw YahooRainParseException("Yahoo rain response compression is invalid")
+        } catch (error: IOException) {
+            if (error is java.io.InterruptedIOException) throw IOException("Yahoo rain request interrupted or timed out")
+            throw YahooRainTransportException()
         }
     }
 
@@ -53,14 +61,23 @@ internal class YahooRainClient(private val clientId: String) {
         require(points.size <= 10) { "Yahoo Weather API supports at most 10 coordinates" }
 
         val encodedClientId = URLEncoder.encode(clientId.trim(), Charsets.UTF_8.name())
+        require(points.all { it.latitude.isFinite() && it.latitude in -90.0..90.0 && it.longitude.isFinite() && it.longitude in -180.0..180.0 }) {
+            "Yahoo coordinates are invalid"
+        }
+        require(points.map { it.id }.toSet().size == points.size) { "Yahoo coordinate identifiers must be unique" }
+        require(points.map { it.latitude to it.longitude }.toSet().size == points.size) {
+            "Yahoo coordinates must be unique"
+        }
         val coordinates = points.joinToString("%20") { point ->
             "${point.longitude},${point.latitude}"
         }
-        return "$BASE_URL?appid=$encodedClientId" +
+        val url = "$BASE_URL?appid=$encodedClientId" +
             "&coordinates=$coordinates" +
             "&output=json" +
             "&interval=5" +
             "&past=0"
+        require(url.toByteArray(Charsets.UTF_8).size <= MAX_YAHOO_URL_BYTES) { "Yahoo request URL exceeds documented limit" }
+        return url
     }
 
     internal fun parseRainObservations(
@@ -68,6 +85,7 @@ internal class YahooRainClient(private val clientId: String) {
         points: List<RainProbePoint>,
     ): List<RainObservation> {
         val root = try {
+            checkJsonComplexity(body, maxDepth = 64, maxElements = 4_096)
             json.parseToJsonElement(body).jsonObject
         } catch (error: Exception) {
             throw YahooRainParseException("Yahoo rain response is not valid JSON", error)
@@ -95,6 +113,9 @@ internal class YahooRainClient(private val clientId: String) {
                 null
             } ?: throw YahooRainParseException("Yahoo rain Feature has no coordinates")
             val (longitude, latitude) = parseCoordinates(coordinateText)
+            if (!longitude.isFinite() || longitude !in -180.0..180.0 || !latitude.isFinite() || latitude !in -90.0..90.0) {
+                throw YahooRainParseException("Yahoo rain coordinates are out of range")
+            }
             val probe = nearestProbe(latitude, longitude, points)
                 ?: throw YahooRainParseException("Yahoo rain response does not match a requested coordinate")
             if (!usedProbeIds.add(probe.id)) {
@@ -117,18 +138,19 @@ internal class YahooRainClient(private val clientId: String) {
                 } catch (error: Exception) {
                     throw YahooRainParseException("Yahoo rain Weather item is invalid", error)
                 }
-                val type = when (item["Type"]?.jsonPrimitive?.contentOrNull) {
+                val type = when (safeString(item["Type"])) {
                     "observation" -> RainObservationType.Observation
                     "forecast" -> RainObservationType.Forecast
                     else -> return@mapNotNull null
                 }
-                val date = item["Date"]?.jsonPrimitive?.contentOrNull
+                val date = safeString(item["Date"])
                     ?: throw YahooRainParseException("Yahoo rain Weather item has no Date")
                 val rainfall = try {
                     item["Rainfall"]?.jsonPrimitive?.doubleOrNull
                 } catch (_: Exception) {
                     null
-                } ?: throw YahooRainParseException("Yahoo rain Weather item has invalid Rainfall")
+                }?.takeIf { it.isFinite() && it >= 0.0 }
+                    ?: throw YahooRainParseException("Yahoo rain Weather item has invalid Rainfall")
                 RainObservation(
                     probeId = probe.id,
                     type = type,
@@ -169,23 +191,43 @@ internal class YahooRainClient(private val clientId: String) {
     ): RainProbePoint? {
         val nearest = points.minByOrNull { point ->
             val latitudeDelta = point.latitude - latitude
-            val longitudeDelta = point.longitude - longitude
+            val longitudeDelta = shortestLongitudeDelta(point.longitude, longitude)
             latitudeDelta * latitudeDelta + longitudeDelta * longitudeDelta
         } ?: return null
         val latitudeDelta = nearest.latitude - latitude
-        val longitudeDelta = nearest.longitude - longitude
+        val longitudeDelta = shortestLongitudeDelta(nearest.longitude, longitude)
         val distanceSquared = latitudeDelta * latitudeDelta + longitudeDelta * longitudeDelta
         return nearest.takeIf { distanceSquared <= PROBE_MATCH_TOLERANCE_DEGREES * PROBE_MATCH_TOLERANCE_DEGREES }
     }
 
+    private fun shortestLongitudeDelta(first: Double, second: Double): Double {
+        val delta = (first - second) % 360.0
+        return when {
+            delta > 180.0 -> delta - 360.0
+            delta < -180.0 -> delta + 360.0
+            else -> delta
+        }
+    }
+
+    private fun safeString(value: kotlinx.serialization.json.JsonElement?): String? = try {
+        value?.jsonPrimitive?.contentOrNull
+    } catch (_: Exception) {
+        null
+    }
+
     private fun parseYahooDate(value: String): Long {
-        if (value.length != 12) throw YahooRainParseException("Yahoo rain Date is invalid")
+        if (value.length != 12 || value.any { it !in '0'..'9' }) throw YahooRainParseException("Yahoo rain Date is invalid")
         val parser = SimpleDateFormat("yyyyMMddHHmm", Locale.US).apply {
             isLenient = false
             timeZone = TimeZone.getTimeZone("Asia/Tokyo")
         }
         return try {
-            parser.parse(value)?.time ?: throw YahooRainParseException("Yahoo rain Date is invalid")
+            val position = java.text.ParsePosition(0)
+            val parsed = parser.parse(value, position)
+            if (parsed == null || position.index != value.length || parser.format(parsed) != value) {
+                throw YahooRainParseException("Yahoo rain Date is invalid")
+            }
+            parsed.time
         } catch (error: YahooRainParseException) {
             throw error
         } catch (error: Exception) {
@@ -196,5 +238,9 @@ internal class YahooRainClient(private val clientId: String) {
     companion object {
         private const val BASE_URL = "https://map.yahooapis.jp/weather/V1/place"
         private const val PROBE_MATCH_TOLERANCE_DEGREES = 0.002
+        private const val MAX_YAHOO_BYTES = 1L * 1024 * 1024
+        private const val MAX_YAHOO_URL_BYTES = 2048
     }
 }
+
+class YahooRainResponseTooLargeException : YahooRainParseException("Yahoo rain response exceeded its size limit")

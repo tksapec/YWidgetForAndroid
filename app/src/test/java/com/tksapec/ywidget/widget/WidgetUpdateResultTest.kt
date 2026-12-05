@@ -38,7 +38,7 @@ class WidgetUpdateResultTest {
 
         assertFalse(result)
         assertFalse(successSaved)
-        assertEquals("glance failed", errorSaved)
+        assertEquals(WIDGET_UPDATE_ERROR_MESSAGE, errorSaved)
     }
 
     @Test

@@ -25,6 +25,35 @@ class WidgetDisplayStateTest {
     }
 
     @Test
+    fun activeRetryQueueIsNamedAsRetry() {
+        val settings = WidgetSettings(
+            news = listOf(NewsItem("Headline", "https://example.com/news")),
+            refreshQueued = true,
+            pendingWeatherRetry = true,
+        )
+        assertEquals("再試行待ち", statusText(settings, now = 2_000L))
+    }
+
+    @Test
+    fun queuedRetryTakesPriorityOverPreviousStaleResult() {
+        val settings = WidgetSettings(
+            refreshQueued = true,
+            refreshQueuedAtMillis = 1_000L,
+            lastRefreshResult = com.tksapec.ywidget.data.RefreshResult.Stale,
+            pendingWeatherRetry = true,
+        )
+        assertEquals("再試行待ち", statusText(settings, now = 2_000L))
+        assertEquals("再試行", widgetFooterStatus(settings, now = 2_000L))
+    }
+
+    @Test
+    fun compactVerticalSpacingOnlyAppliesAtSmallWidgetHeights() {
+        assertTrue(shouldUseCompactVerticalSpacing(110f))
+        assertTrue(shouldUseCompactVerticalSpacing(120f))
+        assertFalse(shouldUseCompactVerticalSpacing(121f))
+    }
+
+    @Test
     fun queuedWorkRemainsQueuedWhileConstraintsDelayExecution() {
         val settings = WidgetSettings(refreshQueued = true)
 
@@ -69,7 +98,7 @@ class WidgetDisplayStateTest {
     }
 
     @Test
-    fun activeRefreshKeepsExistingNewsAndUsesNormalStatus() {
+    fun activeRefreshKeepsExistingNewsAndShowsRefreshState() {
         val news = NewsItem("Headline", "https://example.com/news")
         val settings = WidgetSettings(
             news = listOf(news),
@@ -80,9 +109,7 @@ class WidgetDisplayStateTest {
 
         assertEquals(listOf(news), newsForDisplay(settings))
         val text = statusText(settings, now = 3_000L)
-        assertTrue(text.startsWith("更新: "))
-        assertFalse(text.contains("ニュース更新中..."))
-        assertFalse(text.contains("更新中"))
+        assertTrue(text.contains("更新中"))
     }
 
     @Test
@@ -97,5 +124,40 @@ class WidgetDisplayStateTest {
         )
 
         assertTrue(statusText(settings, now = 4_000L).startsWith("更新: "))
+    }
+
+    @Test
+    fun weatherOnlyFailureIsNotPresentedAsSuccessfulNewsRefresh() {
+        val settings = WidgetSettings(
+            news = listOf(NewsItem("Headline", "https://example.com/news")),
+            newsUpdatedAtMillis = 1_000L,
+            lastRefreshResult = com.tksapec.ywidget.data.RefreshResult.Failed,
+            lastRefreshMessage = "天気取得失敗",
+            lastRefreshFinishedAtMillis = 2_000L,
+        )
+        assertTrue(statusText(settings, now = 3_000L).startsWith("更新失敗 / 最終成功: "))
+    }
+
+    @Test
+    fun footerKeepsRefreshStateCompactAndShowsTokyoDate() {
+        assertEquals("未取得", widgetFooterStatus(WidgetSettings(), now = 1_000L))
+        assertEquals(
+            "再試行",
+            widgetFooterStatus(WidgetSettings(refreshQueued = true, pendingWeatherRetry = true), now = 1_000L),
+        )
+        assertEquals("一部失敗", widgetFooterStatus(
+            WidgetSettings(lastRefreshResult = com.tksapec.ywidget.data.RefreshResult.PartialSuccess),
+            now = 1_000L,
+        ))
+        assertEquals("1/1", todayDateLabel(0L))
+    }
+
+    @Test
+    fun unicodeShortcutLabelUsesGraphemeBoundariesAcrossScripts() {
+        assertEquals("ABĆDEF…", truncateWidgetLabel("ABĆDEFG", maxClusters = 6))
+        assertEquals("👩‍👩‍👧‍👦AB…", truncateWidgetLabel("👩‍👩‍👧‍👦ABCD", maxClusters = 3))
+        assertEquals("🇯🇵A…", truncateWidgetLabel("🇯🇵ABCD", maxClusters = 2))
+        assertEquals("각…", truncateWidgetLabel("각AB", maxClusters = 1))
+        assertEquals("क्ष…", truncateWidgetLabel("क्षAB", maxClusters = 1))
     }
 }

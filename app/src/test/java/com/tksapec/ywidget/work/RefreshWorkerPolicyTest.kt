@@ -1,6 +1,7 @@
 package com.tksapec.ywidget.work
 
 import androidx.work.ExistingWorkPolicy
+import androidx.work.Data
 import com.tksapec.ywidget.data.NewsItem
 import com.tksapec.ywidget.data.REFRESH_ACTIVE_TIMEOUT_MILLIS
 import com.tksapec.ywidget.data.RefreshResult
@@ -10,6 +11,7 @@ import com.tksapec.ywidget.work.shouldRunWidgetRefreshSetup
 import com.tksapec.ywidget.network.EmptyRssException
 import com.tksapec.ywidget.network.RssHttpException
 import com.tksapec.ywidget.network.RssParseException
+import com.tksapec.ywidget.network.WeatherHttpException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -18,6 +20,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RefreshWorkerPolicyTest {
+    @Test
+    fun sixtyFourManualRainScopesStayWithinWorkManagerDataLimit() {
+        val ids = (0 until 64).map { "00000000-0000-0000-0000-${it.toString().padStart(12, '0')}" }.toTypedArray()
+        val scopes = (1..64).map { id ->
+            "$id|${"a".repeat(64)}|${Long.MAX_VALUE}"
+        }.toTypedArray()
+        val bytes = Data.Builder()
+            .putStringArray("rain_request_scopes", scopes.map { it as String? }.toTypedArray())
+            .putStringArray("rain_manual_request_ids", ids.map { it as String? }.toTypedArray())
+            .build()
+            .toByteArray()
+        assertTrue(bytes.size < 10 * 1024)
+    }
+
+    @Test
+    fun manualWeatherProgressCompletesOnlyDurableTerminalOwners() {
+        assertEquals(
+            setOf("widget:1:inc:1"),
+            completedWeatherOwnersForManualProgress(
+                terminalOwnerTokens = setOf("widget:1:inc:1", "widget:2:inc:1"),
+                retryOwnerTokens = setOf("widget:2:inc:1"),
+                cacheSaved = true,
+            ),
+        )
+        assertTrue(completedWeatherOwnersForManualProgress(
+            terminalOwnerTokens = setOf("widget:1:inc:1"), retryOwnerTokens = emptySet(), cacheSaved = false,
+        ).isEmpty())
+    }
+
     @Test
     fun receiverSetupRunsOnlyForWidgetAndLifecycleBroadcasts() {
         assertTrue(shouldRunWidgetRefreshSetup("android.appwidget.action.APPWIDGET_ENABLED"))
@@ -43,6 +74,23 @@ class RefreshWorkerPolicyTest {
 
         assertTrue(started)
         assertEquals(listOf("running", "cleanup", "widget"), calls)
+    }
+
+    @Test
+    fun refreshOwnershipIsRecordedBeforeCleanupEnqueueCanFail() = runBlocking {
+        val calls = mutableListOf<String>()
+        try {
+            prepareRefreshWork(
+                markRunning = { true },
+                onOwnershipAcquired = { calls += "owned" },
+                enqueueCleanup = { error("enqueue failed") },
+                shouldUpdateWidget = { false },
+                updateWidget = {},
+            )
+        } catch (_: IllegalStateException) {
+            calls += "failed"
+        }
+        assertEquals(listOf("owned", "failed"), calls)
     }
 
     @Test
@@ -163,8 +211,8 @@ class RefreshWorkerPolicyTest {
     }
 
     @Test
-    fun userRefreshAlwaysReplacesExistingWork() {
-        assertEquals(ExistingWorkPolicy.REPLACE, RefreshWorker.userEnqueuePolicy())
+    fun userRefreshAppendsAfterExistingWorkToPreservePendingIntents() {
+        assertEquals(ExistingWorkPolicy.APPEND_OR_REPLACE, RefreshWorker.userEnqueuePolicy())
     }
 
     @Test
@@ -206,7 +254,8 @@ class RefreshWorkerPolicyTest {
         assertTrue(isTransientFailure(RssHttpException(500)))
         assertTrue(isTransientFailure(RssHttpException(429)))
         assertTrue(isTransientFailure(SocketTimeoutException("timeout")))
-        assertTrue(isTransientFailure(IllegalStateException("Weather request failed: HTTP 503")))
+        assertTrue(isTransientFailure(WeatherHttpException(503)))
+        assertFalse(isTransientFailure(IllegalStateException("Weather request failed: HTTP 503")))
     }
 
     @Test

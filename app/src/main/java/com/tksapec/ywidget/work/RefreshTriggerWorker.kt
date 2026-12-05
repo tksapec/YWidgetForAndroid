@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.tksapec.ywidget.data.WidgetPreferences
-import com.tksapec.ywidget.data.isRefreshDue
 import kotlinx.coroutines.CancellationException
 
 class RefreshTriggerWorker(
@@ -12,10 +11,18 @@ class RefreshTriggerWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
-        val settings = WidgetPreferences(applicationContext).currentSettings()
-        if (!settings.isRefreshDue(System.currentTimeMillis(), scheduledTick = true)) return Result.success()
-
         return try {
+            val preferences = WidgetPreferences(applicationContext)
+            RefreshWorker.reconcileQueuedState(applicationContext, preferences)
+            if (RefreshWorker.enqueuePendingManualRequests(applicationContext)) return Result.success()
+            val settings = preferences.currentSettings()
+            if (!RefreshWorker.isRefreshDueForLiveWidgets(
+                    context = applicationContext,
+                    preferences = preferences,
+                    settings = settings,
+                    nowMillis = System.currentTimeMillis(),
+                    scheduledTick = true,
+                )) return Result.success()
             RefreshWorker.enqueueImmediateIfDueFromSettings(applicationContext)
             Result.success()
         } catch (error: CancellationException) {

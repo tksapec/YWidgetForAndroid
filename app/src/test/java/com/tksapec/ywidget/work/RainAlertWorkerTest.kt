@@ -16,6 +16,14 @@ import org.junit.Test
 
 class RainAlertWorkerTest {
     @Test
+    fun locationPermissionLossBlocksCurrentOnlyKeysButKeepsSharedFixedDemand() {
+        val sharedKey = com.tksapec.ywidget.data.rainRequestKey(35.0, 139.0)
+        assertTrue(shouldBlockRainFetchForLocationPermission(sharedKey, setOf(sharedKey), emptySet(), false))
+        assertFalse(shouldBlockRainFetchForLocationPermission(sharedKey, setOf(sharedKey), setOf(sharedKey), false))
+        assertFalse(shouldBlockRainFetchForLocationPermission(sharedKey, setOf(sharedKey), setOf(sharedKey), true))
+    }
+
+    @Test
     fun fixedTargetUsesResolvedCoordinates() {
         val settings = rainSettings(
             weatherLocationMode = WeatherLocationMode.Fixed,

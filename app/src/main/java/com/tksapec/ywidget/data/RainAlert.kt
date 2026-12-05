@@ -51,6 +51,14 @@ internal data class RainObservation(
     val rainfallMmPerHour: Double,
 )
 
+@kotlinx.serialization.Serializable
+data class RainTimelineEntry(
+    val probeId: String,
+    val type: String,
+    val timestampMillis: Long,
+    val rainfallMmPerHour: Double,
+)
+
 data class RainAlertState(
     val level: RainAlertLevel,
     val minutesUntilRain: Int? = null,
@@ -58,6 +66,10 @@ data class RainAlertState(
     val rainfallMmPerHour: Double? = null,
     val nearbyOnly: Boolean = false,
     val updatedAtMillis: Long,
+    val timeline: List<RainTimelineEntry> = emptyList(),
+    val predictedStartAtMillis: Long? = null,
+    val predictedEndAtMillis: Long? = null,
+    val nearbyRainForecast: Boolean? = null,
 ) {
     val isActive: Boolean
         get() = level != RainAlertLevel.None
@@ -97,6 +109,8 @@ internal fun buildRainProbePoints(
     longitude: Double,
     radiusKm: Double = RAIN_ALERT_RADIUS_KM,
 ): List<RainProbePoint> {
+    require(latitude.isFinite() && latitude in -90.0..90.0 && longitude.isFinite() && longitude in -180.0..180.0)
+    require(radiusKm.isFinite() && radiusKm >= 0.0)
     val safeRadiusKm = radiusKm.coerceAtLeast(0.0)
     val latitudeRadians = Math.toRadians(latitude)
     val kilometersPerDegreeLatitude = 111.32
@@ -111,7 +125,7 @@ internal fun buildRainProbePoints(
         longitude = normalizeLongitude(longitude + eastWestDelta * eastFactor),
     )
 
-    return listOf(
+    val points = listOf(
         RainProbePoint(RAIN_CENTER_PROBE_ID, latitude, normalizeLongitude(longitude), isCenter = true),
         point("n", 1.0, 0.0),
         point("ne", diagonalScale, diagonalScale),
@@ -122,16 +136,64 @@ internal fun buildRainProbePoints(
         point("w", 0.0, -1.0),
         point("nw", diagonalScale, -diagonalScale),
     )
+    require(points.map { it.id }.toSet().size == points.size)
+    require(points.map { it.latitude to it.longitude }.toSet().size == points.size)
+    require(points.all { it.latitude.isFinite() && it.longitude.isFinite() })
+    return points
 }
 
 internal fun evaluateRainAlert(
     observations: List<RainObservation>,
     evaluatedAtMillis: Long,
 ): RainAlertState {
-    val baseTimestamp = observations
+    val validObservations = observations.asSequence()
+        .filter { observation ->
+            observation.probeId.length <= 8 && observation.timestampMillis > 0L && observation.rainfallMmPerHour.isFinite() &&
+                observation.rainfallMmPerHour in 0.0..500.0 && when (observation.type) {
+                RainObservationType.Observation -> observation.timestampMillis <= evaluatedAtMillis &&
+                    evaluatedAtMillis - observation.timestampMillis <= RAIN_ALERT_MAX_AGE_MILLIS
+                RainObservationType.Forecast -> observation.timestampMillis >= evaluatedAtMillis &&
+                    observation.timestampMillis <= evaluatedAtMillis + RAIN_CENTER_FORECAST_HORIZON_MINUTES * MINUTE_MILLIS
+            }
+        }
+        .toList()
+    val centerTimeline = validObservations.filter { it.probeId == RAIN_CENTER_PROBE_ID }
+        .let { center ->
+            center.filter { it.type == RainObservationType.Observation }.sortedByDescending { it.timestampMillis }.take(32) +
+                center.filter { it.type == RainObservationType.Forecast }.sortedBy { it.timestampMillis }.take(64)
+        }
+    val neighborIds = setOf("n", "ne", "e", "se", "s", "sw", "w", "nw")
+    val validNeighborForecasts = validObservations.filter { it.probeId in neighborIds && it.type == RainObservationType.Forecast &&
+        it.timestampMillis >= evaluatedAtMillis && it.timestampMillis <= evaluatedAtMillis + RAIN_NEARBY_FORECAST_HORIZON_MINUTES * MINUTE_MILLIS }
+    val nearbySummary = if (neighborIds.all { id -> validNeighborForecasts.any { it.probeId == id } })
+        validNeighborForecasts.any { it.rainfallMmPerHour >= RAIN_ALERT_THRESHOLD_MM_PER_HOUR } else null
+    val timeline = (centerTimeline + validObservations.filterNot { it.probeId == RAIN_CENTER_PROBE_ID }
+        .sortedByDescending { it.timestampMillis }.take((120 - centerTimeline.size).coerceAtLeast(0)))
+        .distinctBy { Triple(it.probeId, it.type, it.timestampMillis) }
+        .sortedWith(compareBy<RainObservation> { it.timestampMillis }.thenBy { it.probeId }.thenBy { it.type.name })
+        .take(120)
+        .map { RainTimelineEntry(it.probeId, it.type.name, it.timestampMillis, it.rainfallMmPerHour) }
+        .toList()
+    val centerForecast = validObservations.asSequence()
+        .filter { it.probeId == RAIN_CENTER_PROBE_ID && it.type == RainObservationType.Forecast &&
+            it.timestampMillis >= evaluatedAtMillis && it.timestampMillis <= evaluatedAtMillis + RAIN_CENTER_FORECAST_HORIZON_MINUTES * MINUTE_MILLIS }
+        .sortedBy { it.timestampMillis }
+        .toList()
+    val currentlyRainingAtCenter = validObservations.asSequence()
+        .filter { it.probeId == RAIN_CENTER_PROBE_ID && it.type == RainObservationType.Observation && it.timestampMillis <= evaluatedAtMillis }
+        .maxByOrNull { it.timestampMillis }
+        ?.rainfallMmPerHour?.let { it >= RAIN_ALERT_THRESHOLD_MM_PER_HOUR } == true
+    val predictedStart = if (currentlyRainingAtCenter) null else
+        centerForecast.firstOrNull { it.rainfallMmPerHour >= RAIN_ALERT_THRESHOLD_MM_PER_HOUR }?.timestampMillis
+    val endSearchStart = predictedStart ?: evaluatedAtMillis.takeIf { currentlyRainingAtCenter }
+    val predictedEnd = endSearchStart?.let { start ->
+        centerForecast.firstOrNull { it.timestampMillis > start && it.rainfallMmPerHour < RAIN_ALERT_THRESHOLD_MM_PER_HOUR }?.timestampMillis
+    }
+    val baseTimestamp = validObservations
         .filter { it.probeId == RAIN_CENTER_PROBE_ID && it.type == RainObservationType.Observation }
         .maxOfOrNull { it.timestampMillis }
-        ?: return RainAlertState(RainAlertLevel.None, updatedAtMillis = evaluatedAtMillis)
+        ?: return RainAlertState(RainAlertLevel.None, updatedAtMillis = evaluatedAtMillis, timeline = timeline,
+            predictedStartAtMillis = predictedStart, predictedEndAtMillis = predictedEnd, nearbyRainForecast = nearbySummary)
 
     val currentCenter = observations
         .filter {
@@ -149,10 +211,14 @@ internal fun evaluateRainAlert(
             rainfallMmPerHour = currentCenter.rainfallMmPerHour,
             nearbyOnly = false,
             updatedAtMillis = evaluatedAtMillis,
+            timeline = timeline,
+            predictedStartAtMillis = predictedStart,
+            predictedEndAtMillis = predictedEnd,
+            nearbyRainForecast = nearbySummary,
         )
     }
 
-    val candidates = observations.mapNotNull { observation ->
+    val candidates = validObservations.mapNotNull { observation ->
         if (observation.rainfallMmPerHour < RAIN_ALERT_THRESHOLD_MM_PER_HOUR) return@mapNotNull null
         if (observation.probeId == RAIN_CENTER_PROBE_ID && observation.type == RainObservationType.Observation) {
             return@mapNotNull null
@@ -180,7 +246,8 @@ internal fun evaluateRainAlert(
     val candidate = candidates.minWithOrNull(
         compareBy<RainCandidate> { it.minutesUntilRain }
             .thenBy { it.nearbyOnly },
-    ) ?: return RainAlertState(RainAlertLevel.None, updatedAtMillis = evaluatedAtMillis)
+    ) ?: return RainAlertState(RainAlertLevel.None, updatedAtMillis = evaluatedAtMillis, timeline = timeline,
+        predictedStartAtMillis = predictedStart, predictedEndAtMillis = predictedEnd, nearbyRainForecast = nearbySummary)
 
     val level = levelForMinutes(candidate.minutesUntilRain)
     return RainAlertState(
@@ -190,6 +257,10 @@ internal fun evaluateRainAlert(
         rainfallMmPerHour = candidate.rainfallMmPerHour,
         nearbyOnly = candidate.nearbyOnly,
         updatedAtMillis = evaluatedAtMillis,
+        timeline = timeline,
+        predictedStartAtMillis = predictedStart,
+        predictedEndAtMillis = predictedEnd,
+        nearbyRainForecast = nearbySummary,
     )
 }
 
@@ -325,8 +396,9 @@ private data class RainCandidate(
 )
 
 private fun normalizeLongitude(longitude: Double): Double {
-    var normalized = longitude
-    while (normalized > 180.0) normalized -= 360.0
-    while (normalized < -180.0) normalized += 360.0
+    if (!longitude.isFinite()) return Double.NaN
+    var normalized = longitude % 360.0
+    if (normalized > 180.0) normalized -= 360.0
+    if (normalized < -180.0) normalized += 360.0
     return normalized
 }

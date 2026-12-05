@@ -1,0 +1,19 @@
+# Batch 07B design
+
+基準 renewal/develop: adca5be5f8c3742e013c87e95f4b89428f528f0f。  
+指示 review/instructions: 430bb858190da97088af3950a12332f9e7084d1a / BATCH-07B blob ad0070872ade89a8d4149432c91cc93b76fab605。作業は基準checkoutから分離した隔離作業ツリーで継続した。
+
+## 設計決定
+
+- ニュース/天気/雨の取得状態は共有bounded repositoryに置き、画面は実際の要求keyとwidget incarnation/revisionに結び付いたbindingだけを表示する。旧共通キーは共通ownerの結果だけを投影する。
+- ニュースと共有取得中markerはrefresh generationを所有者として保持する。新世代開始時に旧markerをDataStore transactionで掃除し、終了処理は自世代だけ解除できる。
+- 手動更新意図は最大64要求/128KiBの永続queueで保持する。同じscope/revision/要求内容はcoalesceし、異なる要求はAPPEND_OR_REPLACE chainに載せる。queueから雨予報意図を対象scope付きWorkManager requestへ渡した後に限り雨部分をackする。enqueue失敗時はintentを保持し、periodic triggerが再投入する。
+- 天気の共有keyはOpen-Meteoの実request条件と厳密なDouble座標表現からSHA-256を作る。実座標が一致しない地域名は共有しない。cacheは64結果/64binding/128KiB、表示TTLは2時間。異なる更新間隔は需要ごとにdue判定し、同一点の短間隔ownerの取得結果を長間隔ownerにもprojectする。実行一回の異なる座標は最大16。
+- 雨の共有keyは実座標、9地点probe条件、半径・閾値を含む不透明SHA-256。result/bindingは最大64件ずつ/128KiB。1回のWorker実行は最大8地域（最大72座標/1リクエスト各地域）とし、古い取得時刻から選ぶ。Yahooの契約上限は手元資料で確認できず、8地域はアプリ側の保守的な実行上限として設定した。periodicは既存unique workerの15分、結果期限は既存level別判定を継承する。
+- 個別化の初回は現共通mode/query/rain opt-in/intervalをsnapshotする。07A schema1既存recordの追加fieldはnull=共通継承のまま読む。個別項目ごとにnullへ戻して共通値を継承でき、widget設定revision/incarnationで遅延callbackとcache表示を分離する。
+- 更新間隔10/15/30/60分はwidget profileに保持し、1本の既存periodic refreshを最短profile間隔で設定する。WorkManagerの15分下限、実行時刻非保証は維持。雨は既存の単一15分periodic workを維持する。
+- Widgetの4x2、250x110dp、縦横resize、SizeMode.Exact、既存階層/ニュース領域/タップ/refresh表示、Manifest、権限、依存、Gradle/version/署名は変更しない。
+
+## 残る検証境界
+
+Cloud内の全ソースcompileとDataStore repository + production acquisition coordinator + fake fetchを使った結合fixtureで検証する。実WorkManager scheduler、Glance実表示、実Android端末、Open-Meteo/Yahoo外部通信、Gradle実task/APK/Lint/署名は実行しない。個別のfixed queryはGeocoder解決後の実座標keyで共有する。location permissionがなければCurrent ownerを解決/送信せずwidget提供時にも既存結果を表示しない。
