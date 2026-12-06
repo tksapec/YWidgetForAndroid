@@ -180,6 +180,7 @@ internal const val WIDGET_UPDATE_ERROR_MESSAGE = "ウィジェット更新失敗
 @Composable
 private fun YWidgetContent(settings: WidgetSettings, appWidgetId: Int) {
     val style = settings.displayStyle
+    val widgetWidthDp = LocalSize.current.width.value
     val compactVerticalSpacing = shouldUseCompactVerticalSpacing(LocalSize.current.height.value)
     val now = System.currentTimeMillis()
     val rainDisplay = rainAlertDisplay(settings, now)
@@ -207,7 +208,7 @@ private fun YWidgetContent(settings: WidgetSettings, appWidgetId: Int) {
             settings = settings,
             now = now,
         )
-        BottomActions(settings, now)
+        BottomActions(settings, now, widgetWidthDp)
     }
 }
 
@@ -462,7 +463,7 @@ private fun RainAlertBar(display: RainAlertDisplay, compactVerticalSpacing: Bool
 }
 
 @Composable
-private fun BottomActions(settings: WidgetSettings, now: Long) {
+private fun BottomActions(settings: WidgetSettings, now: Long, widgetWidthDp: Float) {
     val packageManager = LocalContext.current.packageManager
     Row(
         modifier = GlanceModifier.fillMaxWidth(),
@@ -479,11 +480,7 @@ private fun BottomActions(settings: WidgetSettings, now: Long) {
                     false
                 }
             }
-        val launcherLabelClusters = when (launcherApps.size) {
-            3 -> 2
-            2 -> 3
-            else -> 5
-        }
+        val launcherLabelClusters = launcherLabelClustersForCount(launcherApps.size, widgetWidthDp)
         launcherApps.forEach { app -> LauncherAppButton(app, launcherLabelClusters) }
         Text(
             text = widgetFooterStatus(settings, now),
@@ -511,6 +508,22 @@ private fun BottomActions(settings: WidgetSettings, now: Long) {
             maxLines = 1,
         )
         TodayButton(now)
+    }
+}
+
+internal fun launcherLabelClustersForCount(appCount: Int, widgetWidthDp: Float): Int {
+    if (widgetWidthDp >= 360f) {
+        return when (appCount) {
+            3 -> 5
+            2 -> 6
+            1 -> 7
+            else -> 5
+        }
+    }
+    return when (appCount) {
+        3 -> 3
+        2 -> 4
+        else -> 5
     }
 }
 

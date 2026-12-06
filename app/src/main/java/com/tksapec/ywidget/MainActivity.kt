@@ -17,11 +17,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
@@ -45,7 +48,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
@@ -152,6 +155,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightNavigationBars = true
         widgetLaunchRequest.value = readWidgetLaunchRequest(intent)
         if (hasPlacedWidgets()) {
             lifecycleScope.launch {
@@ -180,8 +184,9 @@ class MainActivity : ComponentActivity() {
                 activityLifecycle.lifecycle.addObserver(observer)
                 onDispose { activityLifecycle.lifecycle.removeObserver(observer) }
             }
-            val widgetIds by produceState(initialValue = intArrayOf(), this, widgetListRefreshKey) {
-                value = AppWidgetManager.getInstance(this@MainActivity)
+            var widgetIds by remember { mutableStateOf(intArrayOf()) }
+            LaunchedEffect(widgetListRefreshKey) {
+                widgetIds = AppWidgetManager.getInstance(this@MainActivity)
                     .getAppWidgetIds(ComponentName(this@MainActivity, YWidgetReceiver::class.java))
             }
             var selectedWidgetId by rememberSaveable { mutableIntStateOf(widgetLaunchRequest.value.first) }
@@ -200,10 +205,14 @@ class MainActivity : ComponentActivity() {
             val selectedSettingsFlow = remember(selectedWidgetId) {
                 if (selectedWidgetId > 0) preferences.settingsFlowForWidget(selectedWidgetId) else preferences.settingsFlow
             }
-            val settingsState by selectedSettingsFlow
-                .map<WidgetSettings, SettingsLoadState> { SettingsLoadState.Loaded(it) }
-                .catch { emit(SettingsLoadState.Failed) }
-                .collectAsStateWithLifecycle(initialValue = SettingsLoadState.Loading)
+            val settingsStateFlow = remember(selectedSettingsFlow) {
+                selectedSettingsFlow
+                    .map<WidgetSettings, SettingsLoadState> { SettingsLoadState.Loaded(it) }
+                    .catch { emit(SettingsLoadState.Failed) }
+            }
+            val settingsState by settingsStateFlow.collectAsStateWithLifecycle(
+                initialValue = SettingsLoadState.Loading,
+            )
 
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -700,13 +709,14 @@ private fun SettingsScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    val launcherAppOptions by produceState(emptyList(), context, appRefreshKey) {
+    var launcherAppOptions by remember { mutableStateOf(emptyList<LauncherAppShortcut>()) }
+    LaunchedEffect(context, appRefreshKey) {
         try {
-            value = withContext(Dispatchers.IO) { loadLauncherAppOptions(context) }
+            launcherAppOptions = withContext(Dispatchers.IO) { loadLauncherAppOptions(context) }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            value = emptyList()
+            launcherAppOptions = emptyList()
         }
     }
     var fixedLocationInput by rememberSaveable { mutableStateOf(settings.fixedLocationQuery) }
@@ -849,6 +859,7 @@ private fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
             .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),

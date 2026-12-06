@@ -160,4 +160,17 @@ class WidgetDisplayStateTest {
         assertEquals("각…", truncateWidgetLabel("각AB", maxClusters = 1))
         assertEquals("क्ष…", truncateWidgetLabel("क्षAB", maxClusters = 1))
     }
+
+    @Test
+    fun launcherLabelsExpandOnWideWidgetsAndStayCompactOnNarrowWidgets() {
+        assertEquals(5, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 371f))
+        assertEquals(5, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 360f))
+        assertEquals(6, launcherLabelClustersForCount(appCount = 2, widgetWidthDp = 371f))
+        assertEquals(7, launcherLabelClustersForCount(appCount = 1, widgetWidthDp = 371f))
+        assertEquals(5, launcherLabelClustersForCount(appCount = 0, widgetWidthDp = 371f))
+        assertEquals(3, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 359f))
+        assertEquals(4, launcherLabelClustersForCount(appCount = 2, widgetWidthDp = 359f))
+        assertEquals(5, launcherLabelClustersForCount(appCount = 1, widgetWidthDp = 359f))
+        assertEquals(3, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 250f))
+    }
 }
