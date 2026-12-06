@@ -8,10 +8,17 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import java.nio.file.Files
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,6 +28,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WidgetPreferencesTest {
+    @Test
+    fun activeWidgetSettingsFlowReceivesWeatherSuccessAndRefreshCompletion() = withPreferences { preferences ->
+        preferences.updateWeatherEnabled(true)
+        preferences.updateWeatherLocationMode(WeatherLocationMode.Fixed)
+        preferences.updateWeatherRefreshing(true)
+
+        val subscribed = CompletableDeferred<Unit>()
+        val activeFlow = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).async(start = CoroutineStart.UNDISPATCHED) {
+            preferences.settingsFlowForWidget(0).onEach { subscribed.complete(Unit) }.drop(1).first()
+        }
+        withTimeout(5_000L) { subscribed.await() }
+        preferences.saveWeather(code = 0, temperatureCelsius = 25.0, locationLabel = "東京", updatedAtMillis = 3_000L)
+        val completed = withTimeout(5_000L) { activeFlow.await() }
+
+        assertFalse(completed.weatherRefreshing)
+        assertEquals(0, completed.weatherCode)
+        assertEquals(25.0, completed.temperatureCelsius!!, 0.0)
+        assertEquals("東京", completed.locationLabel)
+        assertEquals(3_000L, completed.weatherUpdatedAtMillis)
+    }
+
     @Test
     fun settingsBackupRestoresAllowlistedValuesAndMapsProfileToLiveWidgetWithoutReusingIdentity() = withPreferences { preferences ->
         preferences.updateSelectedCategories(setOf(NewsCategory.Top, NewsCategory.Business))

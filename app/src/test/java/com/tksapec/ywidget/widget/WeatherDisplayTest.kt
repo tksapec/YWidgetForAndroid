@@ -2,6 +2,9 @@ package com.tksapec.ywidget.widget
 
 import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetSettings
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -148,5 +151,88 @@ class WeatherDisplayTest {
 
         assertEquals("東京 ☀ 25℃", display.text)
         assertFalse(display.isWarning)
+    }
+
+    @Test
+    fun economyModeUsesTheEffectiveRefreshIntervalForWeatherStaleness() {
+        val updatedAtMillis = 1_000L
+        val economySettings = WidgetSettings(
+            weatherEnabled = true,
+            weatherLocationMode = WeatherLocationMode.Fixed,
+            updateIntervalMinutes = 30L,
+            economyModeEnabled = true,
+            locationLabel = "東京",
+            weatherCode = 0,
+            temperatureCelsius = 25.0,
+            weatherUpdatedAtMillis = updatedAtMillis,
+        )
+
+        val beforeEffectiveInterval = weatherDisplay(
+            economySettings,
+            now = updatedAtMillis + 60L * 60_000L - 1L,
+        )!!
+        assertEquals("東京 ☀ 25℃", beforeEffectiveInterval.text)
+        assertFalse(beforeEffectiveInterval.isWarning)
+
+        val atEffectiveInterval = weatherDisplay(
+            economySettings,
+            now = updatedAtMillis + 60L * 60_000L,
+        )!!
+        assertEquals("東京 ☀ 25℃ / 古い", atEffectiveInterval.text)
+        assertTrue(atEffectiveInterval.isWarning)
+
+        val standardMode = weatherDisplay(
+            economySettings.copy(economyModeEnabled = false),
+            now = updatedAtMillis + 30L * 60_000L,
+        )!!
+        assertEquals("東京 ☀ 25℃ / 古い", standardMode.text)
+        assertTrue(standardMode.isWarning)
+    }
+
+    @Test
+    fun glanceSettingsFlowEmitsLatestDataAndReappliesLocationPermissionRedaction() = runBlocking {
+        var hasPermission = true
+        val first = WidgetSettings(
+            weatherEnabled = true,
+            weatherLocationMode = WeatherLocationMode.Current,
+            locationLabel = "東京",
+            weatherCode = 0,
+            temperatureCelsius = 25.0,
+            rainAlertLevel = com.tksapec.ywidget.data.RainAlertLevel.Raining,
+            rainAlertMinutesUntilRain = 10,
+            rainAlertRainAtMillis = 20_000L,
+            rainAlertRainfallMmPerHour = 8.0,
+            rainAlertUpdatedAtMillis = 1_000L,
+        )
+        val latest = first.copy(
+            locationLabel = "大阪",
+            weatherCode = 3,
+            temperatureCelsius = 21.0,
+            weatherUpdatedAtMillis = 2_000L,
+            weatherRefreshing = false,
+            refreshStartedAtMillis = 0L,
+        )
+
+        val source = flow {
+            emit(first)
+            emit(latest)
+            hasPermission = false
+            emit(latest.copy(locationLabel = "札幌"))
+        }
+        val collected = glanceSettingsFlow(source) { hasPermission }.toList()
+        assertEquals(3, collected.size)
+        assertEquals("大阪", collected[1].locationLabel)
+        assertEquals(21.0, collected[1].temperatureCelsius!!, 0.0)
+        val redacted = collected.last()
+        assertNull(redacted.locationLabel)
+        assertNull(redacted.weatherCode)
+        assertNull(redacted.temperatureCelsius)
+        assertEquals(0L, redacted.weatherUpdatedAtMillis)
+        assertEquals("位置情報が許可されていません", redacted.lastWeatherError)
+        assertEquals(com.tksapec.ywidget.data.RainAlertLevel.None, redacted.rainAlertLevel)
+        assertNull(redacted.rainAlertMinutesUntilRain)
+        assertNull(redacted.rainAlertRainAtMillis)
+        assertNull(redacted.rainAlertRainfallMmPerHour)
+        assertEquals(0L, redacted.rainAlertUpdatedAtMillis)
     }
 }

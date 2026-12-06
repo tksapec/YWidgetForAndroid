@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.util.Log
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,6 +61,7 @@ import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
 import com.tksapec.ywidget.data.effectiveRainAlertLevel
+import com.tksapec.ywidget.data.effectiveUpdateIntervalMinutes
 import com.tksapec.ywidget.data.hasStaleRefreshState
 import com.tksapec.ywidget.data.isAllowedExternalUrl
 import com.tksapec.ywidget.data.isEffectiveRainAlertFresh
@@ -79,35 +81,54 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 class YWidget : GlanceAppWidget() {
     override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
-        val storedSettings = WidgetPreferences(context).currentSettingsForWidget(appWidgetId)
-        val currentLocationPermission = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-            context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val settings = if (storedSettings.weatherLocationMode == com.tksapec.ywidget.data.WeatherLocationMode.Current && !currentLocationPermission) {
-            storedSettings.copy(
-                weatherCode = null,
-                temperatureCelsius = null,
-                weatherUpdatedAtMillis = 0L,
-                locationLabel = null,
-                lastWeatherError = "位置情報が許可されていません",
-                rainAlertLevel = com.tksapec.ywidget.data.RainAlertLevel.None,
-                rainAlertMinutesUntilRain = null,
-                rainAlertRainAtMillis = null,
-                rainAlertRainfallMmPerHour = null,
-                rainAlertUpdatedAtMillis = 0L,
-                lastRainAlertError = "雨予報用の位置情報を取得できません",
-            )
-        } else storedSettings
+        val preferences = WidgetPreferences(context)
+        val storedSettings = preferences.currentSettingsForWidget(appWidgetId)
+        val settingsFlow = glanceSettingsFlow(preferences.settingsFlowForWidget(appWidgetId)) {
+            context.hasCurrentLocationPermission()
+        }
+        val initialSettings = storedSettings.forGlanceDisplay(context.hasCurrentLocationPermission())
         provideContent {
-            YWidgetContent(settings = settings, appWidgetId = appWidgetId)
+            val latestSettings = settingsFlow.collectAsState(initial = initialSettings).value
+            YWidgetContent(settings = latestSettings, appWidgetId = appWidgetId)
         }
     }
 }
+
+internal fun glanceSettingsFlow(
+    source: Flow<WidgetSettings>,
+    hasCurrentLocationPermission: () -> Boolean,
+): Flow<WidgetSettings> = source.map { settings ->
+    settings.forGlanceDisplay(hasCurrentLocationPermission())
+}
+
+private fun WidgetSettings.forGlanceDisplay(hasCurrentLocationPermission: Boolean): WidgetSettings {
+    if (weatherLocationMode != WeatherLocationMode.Current || hasCurrentLocationPermission) return this
+    return copy(
+        weatherCode = null,
+        temperatureCelsius = null,
+        weatherUpdatedAtMillis = 0L,
+        locationLabel = null,
+        lastWeatherError = LOCATION_PERMISSION_DENIED_LABEL,
+        rainAlertLevel = RainAlertLevel.None,
+        rainAlertMinutesUntilRain = null,
+        rainAlertRainAtMillis = null,
+        rainAlertRainfallMmPerHour = null,
+        rainAlertUpdatedAtMillis = 0L,
+        lastRainAlertError = "雨予報用の位置情報を取得できません",
+    )
+}
+
+private fun Context.hasCurrentLocationPermission(): Boolean =
+    checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+        checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
 suspend fun safeUpdateAll(context: Context): Boolean {
     val preferences = WidgetPreferences(context)
@@ -310,7 +331,10 @@ internal fun weatherDisplay(settings: WidgetSettings, now: Long): WeatherDisplay
     val location = settings.locationLabel?.takeIf { it.isNotBlank() }
         ?.let { "${truncateWidgetLabel(it, maxClusters = 5)} " }.orEmpty()
     val weather = "$location${weatherIconForCode(code)} ${temperature.toInt()}\u2103"
-    val intervalMillis = settings.updateIntervalMinutes.coerceAtLeast(1L) * 60_000L
+    val intervalMillis = effectiveUpdateIntervalMinutes(
+        settings.updateIntervalMinutes,
+        settings.economyModeEnabled,
+    ).coerceAtMost(Long.MAX_VALUE / 60_000L) * 60_000L
     val weatherIsStale = settings.weatherUpdatedAtMillis <= 0L ||
         settings.weatherUpdatedAtMillis > now ||
         now - settings.weatherUpdatedAtMillis >= intervalMillis
