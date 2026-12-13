@@ -244,7 +244,7 @@ private fun Header(settings: WidgetSettings, now: Long, appWidgetId: Int) {
         HeaderTitle(settings)
         WeatherText(settings, now, appWidgetId)
         Box(
-            modifier = GlanceModifier.size(48.dp).clickable(actionRunCallback<RefreshAction>()),
+            modifier = GlanceModifier.size(32.dp).clickable(actionRunCallback<RefreshAction>()),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -579,7 +579,7 @@ private fun RowScope.LauncherAppButton(app: LauncherAppShortcut, maxClusters: In
     Text(
         text = truncateWidgetLabel(app.displayName, maxClusters),
         modifier = GlanceModifier
-            .padding(horizontal = 2.dp, vertical = 4.dp)
+            .padding(horizontal = 2.dp)
             .defaultWeight()
             .clickable(openLauncherAppAction(app.packageName)),
         style = TextStyle(
@@ -596,7 +596,7 @@ private fun RowScope.TodayButton(nowMillis: Long) {
     Text(
         text = "${todayDateLabel(nowMillis)} \u4F55\u306E\u65E5",
         modifier = GlanceModifier
-            .padding(horizontal = 2.dp, vertical = 4.dp)
+            .padding(horizontal = 2.dp)
             .clickable(actionRunCallback<OpenTodayWikipediaAction>()),
         style = TextStyle(
             color = ColorProvider(Color(0xFFE4E4E4)),
