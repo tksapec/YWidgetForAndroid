@@ -163,14 +163,16 @@ class WidgetDisplayStateTest {
 
     @Test
     fun launcherLabelsExpandOnWideWidgetsAndStayCompactOnNarrowWidgets() {
-        assertEquals(5, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 371f))
-        assertEquals(5, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 360f))
-        assertEquals(6, launcherLabelClustersForCount(appCount = 2, widgetWidthDp = 371f))
-        assertEquals(7, launcherLabelClustersForCount(appCount = 1, widgetWidthDp = 371f))
+        assertEquals(7, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 371f))
+        assertEquals(7, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 360f))
+        assertEquals(8, launcherLabelClustersForCount(appCount = 2, widgetWidthDp = 371f))
+        assertEquals(9, launcherLabelClustersForCount(appCount = 1, widgetWidthDp = 371f))
         assertEquals(5, launcherLabelClustersForCount(appCount = 0, widgetWidthDp = 371f))
-        assertEquals(3, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 359f))
-        assertEquals(4, launcherLabelClustersForCount(appCount = 2, widgetWidthDp = 359f))
-        assertEquals(5, launcherLabelClustersForCount(appCount = 1, widgetWidthDp = 359f))
+        assertEquals(4, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 359f))
+        assertEquals(5, launcherLabelClustersForCount(appCount = 2, widgetWidthDp = 359f))
+        assertEquals(6, launcherLabelClustersForCount(appCount = 1, widgetWidthDp = 359f))
         assertEquals(3, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 250f))
+        assertEquals(4, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 300f))
+        assertEquals(7, launcherLabelClustersForCount(appCount = 3, widgetWidthDp = 400f))
     }
 }

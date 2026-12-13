@@ -1,6 +1,7 @@
 package com.tksapec.ywidget.widget
 
 import com.tksapec.ywidget.data.WeatherLocationMode
+import com.tksapec.ywidget.data.CURRENT_LOCATION_UNAVAILABLE_MESSAGE
 import com.tksapec.ywidget.data.WidgetSettings
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
@@ -63,7 +64,37 @@ class WeatherDisplayTest {
 
         val display = weatherDisplay(settings, now = 10_000L)!!
 
-        assertEquals("現在地を取得できませんでした", display.text)
+        assertEquals("現在地未取得", display.text)
+        assertTrue(display.isWarning)
+    }
+
+    @Test
+    fun currentLocationFailureIsShortenedForWidget() {
+        val display = weatherDisplay(
+            WidgetSettings(
+                weatherEnabled = true,
+                weatherLocationMode = WeatherLocationMode.Current,
+                lastWeatherError = CURRENT_LOCATION_UNAVAILABLE_MESSAGE,
+            ),
+            now = 10_000L,
+        )!!
+
+        assertEquals("現在地未取得", display.text)
+        assertTrue(display.isWarning)
+    }
+
+    @Test
+    fun unknownLongWeatherFailureDoesNotFillHeader() {
+        val display = weatherDisplay(
+            WidgetSettings(
+                weatherEnabled = true,
+                weatherLocationMode = WeatherLocationMode.Current,
+                lastWeatherError = "予期しない長いエラー内容のためヘッダーを占有するテキスト",
+            ),
+            now = 10_000L,
+        )!!
+
+        assertEquals("天気取得失敗", display.text)
         assertTrue(display.isWarning)
     }
 

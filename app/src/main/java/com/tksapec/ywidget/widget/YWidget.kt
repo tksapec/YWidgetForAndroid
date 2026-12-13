@@ -60,6 +60,8 @@ import com.tksapec.ywidget.data.RefreshResult
 import com.tksapec.ywidget.data.WeatherLocationMode
 import com.tksapec.ywidget.data.WidgetPreferences
 import com.tksapec.ywidget.data.WidgetSettings
+import com.tksapec.ywidget.data.CURRENT_LOCATION_UNAVAILABLE_MESSAGE
+import com.tksapec.ywidget.data.LOCATION_PERMISSION_DENIED_MESSAGE
 import com.tksapec.ywidget.data.effectiveRainAlertLevel
 import com.tksapec.ywidget.data.effectiveUpdateIntervalMinutes
 import com.tksapec.ywidget.data.hasStaleRefreshState
@@ -241,19 +243,20 @@ private fun Header(settings: WidgetSettings, now: Long, appWidgetId: Int) {
     ) {
         HeaderTitle(settings)
         WeatherText(settings, now, appWidgetId)
-
-        Text(
-            text = "\u21BB",
-            modifier = GlanceModifier
-                .size(32.dp)
-                .clickable(actionRunCallback<RefreshAction>()),
-            style = TextStyle(
-                color = ColorProvider(Color.White),
-                fontSize = 18.sp,
-                textAlign = TextAlign.Center,
-            ),
-            maxLines = 1,
-        )
+        Box(
+            modifier = GlanceModifier.size(48.dp).clickable(actionRunCallback<RefreshAction>()),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "\u21BB",
+                style = TextStyle(
+                    color = ColorProvider(Color.White),
+                    fontSize = 18.sp,
+                    textAlign = TextAlign.Center,
+                ),
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -278,7 +281,7 @@ private fun RowScope.HeaderTitle(settings: WidgetSettings) {
 }
 
 @Composable
-private fun WeatherText(settings: WidgetSettings, now: Long, appWidgetId: Int) {
+private fun RowScope.WeatherText(settings: WidgetSettings, now: Long, appWidgetId: Int) {
     val display = weatherDisplay(settings, now) ?: return
     val context = LocalContext.current
     val currentPermission = settings.weatherLocationMode != WeatherLocationMode.Current ||
@@ -286,13 +289,23 @@ private fun WeatherText(settings: WidgetSettings, now: Long, appWidgetId: Int) {
         context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     Text(
         text = display.text,
-        modifier = GlanceModifier.padding(end = 8.dp).let { base -> if (currentPermission) base.clickable(actionStartActivity(
-            intent = Intent(LocalContext.current, com.tksapec.ywidget.MainActivity::class.java)
-                .putExtra("com.tksapec.ywidget.EXTRA_WIDGET_ID", appWidgetId)
-                .putExtra("com.tksapec.ywidget.EXTRA_WIDGET_INCARNATION", settings.widgetInstanceIncarnation)
-                .putExtra("com.tksapec.ywidget.EXTRA_DETAIL", if (settings.rainAlertEnabled && rainAlertDisplay(settings, now) != null) "rain" else "weather"),
-            parameters = actionParametersOf(),
-        )) else base },
+        modifier = GlanceModifier
+            .padding(end = 4.dp)
+            .let { base ->
+                if (currentPermission) {
+                    base.clickable(
+                        actionStartActivity(
+                            intent = Intent(LocalContext.current, com.tksapec.ywidget.MainActivity::class.java)
+                                .putExtra("com.tksapec.ywidget.EXTRA_WIDGET_ID", appWidgetId)
+                                .putExtra("com.tksapec.ywidget.EXTRA_WIDGET_INCARNATION", settings.widgetInstanceIncarnation)
+                                .putExtra("com.tksapec.ywidget.EXTRA_DETAIL", "weather"),
+                            parameters = actionParametersOf(),
+                        ),
+                    )
+                } else {
+                    base
+                }
+            },
         style = TextStyle(
             color = ColorProvider(if (display.isWarning) Color(0xFFFFC268) else Color(0xFFE4E4E4)),
             fontSize = display.fontSizeSp.sp,
@@ -320,10 +333,11 @@ internal fun weatherDisplay(settings: WidgetSettings, now: Long): WeatherDisplay
         if (refreshing) {
             return WeatherDisplay("\u5929\u6C17\u66F4\u65B0\u4E2D...", isWarning = false, fontSizeSp = 11)
         }
-        val message = when {
-            error == LOCATION_PERMISSION_DENIED_LABEL -> "位置権限なし"
-            error != null -> error
-            else -> "天気未取得"
+        val message = when (error) {
+            LOCATION_PERMISSION_DENIED_LABEL, LOCATION_PERMISSION_DENIED_MESSAGE -> "位置権限なし"
+            CURRENT_LOCATION_UNAVAILABLE_MESSAGE, "現在地取得失敗", "現在地を取得できませんでした" -> "現在地未取得"
+            null -> "天気未取得"
+            else -> "天気取得失敗"
         }
         return WeatherDisplay(message, isWarning = error != null, fontSizeSp = 11)
     }
@@ -339,7 +353,7 @@ internal fun weatherDisplay(settings: WidgetSettings, now: Long): WeatherDisplay
         settings.weatherUpdatedAtMillis > now ||
         now - settings.weatherUpdatedAtMillis >= intervalMillis
     return when {
-        error == LOCATION_PERMISSION_DENIED_LABEL -> WeatherDisplay("$weather / \u6A29\u9650\u306A\u3057", isWarning = true, fontSizeSp = 10)
+        error == LOCATION_PERMISSION_DENIED_LABEL || error == LOCATION_PERMISSION_DENIED_MESSAGE -> WeatherDisplay("$weather / \u6A29\u9650\u306A\u3057", isWarning = true, fontSizeSp = 10)
         error != null -> WeatherDisplay("$weather / \u66F4\u65B0\u5931\u6557", isWarning = true, fontSizeSp = 10)
         weatherIsStale -> WeatherDisplay("$weather / \u53E4\u3044", isWarning = true, fontSizeSp = 10)
         else -> WeatherDisplay(weather, isWarning = false, fontSizeSp = 12)
@@ -538,25 +552,35 @@ private fun BottomActions(settings: WidgetSettings, now: Long, widgetWidthDp: Fl
 internal fun launcherLabelClustersForCount(appCount: Int, widgetWidthDp: Float): Int {
     if (widgetWidthDp >= 360f) {
         return when (appCount) {
-            3 -> 5
-            2 -> 6
-            1 -> 7
+            3 -> 7
+            2 -> 8
+            1 -> 9
+            else -> 5
+        }
+    }
+    if (widgetWidthDp >= 300f) {
+        return when (appCount) {
+            3 -> 4
+            2 -> 5
+            1 -> 6
             else -> 5
         }
     }
     return when (appCount) {
         3 -> 3
         2 -> 4
+        1 -> 5
         else -> 5
     }
 }
 
 @Composable
-private fun LauncherAppButton(app: LauncherAppShortcut, maxClusters: Int) {
+private fun RowScope.LauncherAppButton(app: LauncherAppShortcut, maxClusters: Int) {
     Text(
         text = truncateWidgetLabel(app.displayName, maxClusters),
         modifier = GlanceModifier
-            .padding(top = 2.dp, end = 6.dp)
+            .padding(horizontal = 2.dp, vertical = 4.dp)
+            .defaultWeight()
             .clickable(openLauncherAppAction(app.packageName)),
         style = TextStyle(
             color = ColorProvider(Color(0xFFE4E4E4)),
@@ -568,11 +592,11 @@ private fun LauncherAppButton(app: LauncherAppShortcut, maxClusters: Int) {
 }
 
 @Composable
-private fun TodayButton(nowMillis: Long) {
+private fun RowScope.TodayButton(nowMillis: Long) {
     Text(
         text = "${todayDateLabel(nowMillis)} \u4F55\u306E\u65E5",
         modifier = GlanceModifier
-            .padding(top = 2.dp)
+            .padding(horizontal = 2.dp, vertical = 4.dp)
             .clickable(actionRunCallback<OpenTodayWikipediaAction>()),
         style = TextStyle(
             color = ColorProvider(Color(0xFFE4E4E4)),
